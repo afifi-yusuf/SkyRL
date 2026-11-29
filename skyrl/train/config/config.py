@@ -1485,7 +1485,7 @@ class DeltaWeightSyncConfig(BaseConfig):
 
     publish_num_workers: Optional[int] = None
     """Number of trainer-side worker threads used to compute and compress delta payloads.
-    If unset, the publisher uses ``min(8, os.cpu_count())``."""
+    If unset, the publisher uses ``min(32, os.cpu_count())``."""
 
     checkpoint_load_format: Literal["vllm_multi_thread_safetensors", "vllm_fastsafetensors"] = (
         "vllm_multi_thread_safetensors"

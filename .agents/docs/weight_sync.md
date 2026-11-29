@@ -404,7 +404,9 @@ publishes bytes to `sync_dir` and the receiver pulls them.
 full model, XORs it against the new weights to get a per-tensor patch, zstd-compresses each
 patch, and writes them as safetensors payload files plus a `manifest.json` under
 `<sync_dir>/delta-<version:08d>/`. Unchanged tensors are omitted. Payload files roll over at
-`max_file_size_in_gb`.
+`max_file_size_in_gb`; each finished file is written and uploaded on a background thread (at most
+two in flight) while the next one fills, and all uploads finish before the manifest is written.
+`publish_num_workers` (default `min(32, cpu_count)`) threads do the XOR, checksum and zstd.
 
 **Fetch (receiver, before pause).** A control-plane operation the other backends do not have:
 `SkyrlWeightSyncClient.fetch_weights` → `/fetch_weights` on every server, driven by
