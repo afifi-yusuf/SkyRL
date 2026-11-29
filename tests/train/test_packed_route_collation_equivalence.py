@@ -91,21 +91,32 @@ def parallel_state(monkeypatch):
     return mpu
 
 
+class _Router:
+    """A trunk router's ``RouterReplay`` instance."""
+
+    is_mtp_layer = False
+
+    def __init__(self, layer_number=None):
+        self.layer_number = layer_number
+
+    def set_target_indices(self, indices):
+        self.target_topk_idx = indices
+
+
 @pytest.fixture
 def router_replay(monkeypatch):
     """Capture what ``install_replay_forward`` hands Megatron."""
     module = types.ModuleType("megatron.core.transformer.moe.router_replay")
 
     class RouterReplay:
-        global_router_replay_instances = [object() for _ in range(NUM_LAYERS)]
-        replay_data: list[torch.Tensor] | None = None
+        global_router_replay_instances = [_Router() for _ in range(NUM_LAYERS)]
 
         @classmethod
-        def set_replay_data(cls, replay_data):
-            cls.replay_data = replay_data
+        def get_instances(cls, is_mtp_layer=None):
+            return cls.global_router_replay_instances
 
         @classmethod
-        def set_global_router_replay_action(cls, action):
+        def set_global_router_replay_action(cls, action, *, is_mtp_layer=None):
             pass
 
     module.RouterReplay = RouterReplay
@@ -201,7 +212,7 @@ def _run_both_paths(
         )
 
     tp_rank = tp_size - 1
-    router_replay.global_router_replay_instances = [SimpleNamespace(layer_number=layer + 1) for layer in local_layers]
+    router_replay.global_router_replay_instances = [_Router(layer_number=layer + 1) for layer in local_layers]
 
     cp_size = parallel_state.get_context_parallel_world_size()
     layout = TokenLayout.build(
@@ -222,7 +233,7 @@ def _run_both_paths(
         tp_rank=tp_rank,
     )
     replay_utils.install_replay_forward(local_routes)
-    new_replay_data = [tensor.clone() for tensor in router_replay.replay_data]
+    new_replay_data = [router.target_topk_idx.clone() for router in router_replay.global_router_replay_instances]
 
     reference = _reference_replay_data(
         padded_routes,

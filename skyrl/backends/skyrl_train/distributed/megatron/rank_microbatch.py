@@ -454,7 +454,7 @@ def build_rank_microbatch(host: HostMicrobatch, view: RankView, features: Microb
             rollout_expert_indices,
             host.router_padding_mask,
             layout,
-            router_replay_instances=RouterReplay.global_router_replay_instances,
+            router_replay_instances=RouterReplay.get_instances(is_mtp_layer=False),
             stage_layer_range=view.stage_layer_range,
             hybrid_layer_pattern=view.hybrid_layer_pattern,
             tp_size=view.tp_size,

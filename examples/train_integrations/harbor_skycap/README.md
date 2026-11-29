@@ -158,7 +158,7 @@ pull one version, or none to pull every version:
 
 ```bash
 uv run --isolated --extra skyrl-train --extra harbor --extra skycap \
-  python -m examples.train_integrations.harbor_skycap.record_index \
+  python -m skyrl.integration.harbor_skycap.record_index \
   pull my-team/my-project/skycap-records-train-<run id>:train-step-3 ./run-records
 ```
 
@@ -176,21 +176,29 @@ non-zero only when it pulled nothing.
 | Piece | What it does |
 | --- | --- |
 | `entrypoints/main_harbor_skycap.py` | Starts the skycap servers in token mode, in front of the router, from the run's config. Stops them at the end, which writes every trajectory still in memory. |
-| `servers.py` | The server pool: one Ray actor per server, each running a `skycap.CaptureService` on a port of its own. skycap builds how calls reach the model from the options; the integration supplies only its engine wire. |
-| `engine.py` | `SkyRLEngine`: skycap's vLLM wire on `/skyrl/v1/generate`, with packed routed experts and sampler support decoded by SkyRL's own `generate_wire`, and sessions released at `/finish_session`. |
-| `harbor_generator.py` | Per trial: create a trajectory, point the agent's `api_base` at it, run Harbor, and `finish` with the reward to get the samples. A retry gets a fresh trajectory. |
-| `record_index.py` | `SkycapRecordIndex`, a trainer callback: the per-step W&B index of the trajectories the generator logged in a `RecordLog`; and `pull`, which brings a run's records and index back from W&B. Nothing in it is Harbor's. |
-| `compose.py` | Samples to a step-wise `GeneratorOutput`: a trial's paths are contiguous under its `TrajectoryID`, the last one marked `is_last_step` and carrying the reward. |
+| `skyrl/integration/harbor_skycap/servers.py` | The server pool: one Ray actor per server, each running a `skycap.CaptureService` on a port of its own. skycap builds how calls reach the model from the options; the integration supplies only its engine wire. |
+| `skyrl/integration/harbor_skycap/engine.py` | `SkyRLEngine`: skycap's vLLM wire on `/skyrl/v1/generate`, with packed routed experts and sampler support decoded by SkyRL's own `generate_wire`, and sessions released at `/finish_session`. |
+| `skyrl/integration/harbor_skycap/harbor_generator.py` | Per trial: create a trajectory, point the agent's `api_base` at it, run Harbor, and `finish` with the reward to get the samples. A retry gets a fresh trajectory. |
+| `skyrl/integration/harbor_skycap/record_index.py` | `SkycapRecordIndex`, a trainer callback: the per-step W&B index of the trajectories the generator logged in a `RecordLog`; and `pull`, which brings a run's records and index back from W&B. Nothing in it is Harbor's. |
+| `skyrl/integration/harbor_skycap/compose.py` | Samples to a step-wise `GeneratorOutput`: a trial's paths are contiguous under its `TrajectoryID`, the last one marked `is_last_step` and carrying the reward. |
 
 What's imposed on every call:
 - **Sampling:** `generator.sampling_params` (`temperature`, `top_p`, `top_k`, `min_p`), since the trainer computes logprobs with them.
 - **`cache_salt`:** derived from the policy's weight version. It rides in the request body and skycap forwards it.
 - **Session id:** the trajectory id, sent to the router as `X-Session-ID`.
 
-Masking is the sibling's:
-- **Timeout or failed rollout:** the whole instance is masked.
+Masking is the sibling's, from the same function (`skyrl/integration/harbor/masking.py`):
+- **Failed rollout** (a sandbox that never started, no verifier result, a crash, nothing captured, or a
+  trajectory skycap failed, e.g. on an unattributable prompt): the whole instance is masked.
+- **Agent timeout** (`AgentTimeoutError`, not retried): when at least `generator.timeout_mask_instance_fraction`
+  (default `0.25`: two of 8 trials, four of 16) of an instance's trials time out, the whole instance is masked.
+  Below that, only the timed-out trials are, and the instance's other trials train. `0` masks the instance on any
+  timeout; `1` masks only the timed-out trials.
 - **Context-length stop:** trains with reward 0, unless overlong filtering is on.
-- **Failed inside skycap** (e.g. an unattributable prompt): the trial isn't trained on.
+
+Advantage estimators that compare an instance's trials (`grpo`, `rloo`, `maxrl`) still count a masked trial as
+reward 0. `trainer.algorithm.zero_variance_filter` ignores masked trials, so it drops a group whose other trials
+all have the same reward.
 
 R3 (rollout routing replay) needs
 `generator.inference_engine.enable_return_routed_experts=true` and
@@ -209,7 +217,7 @@ counted in `generate/skycap/num_missing_route_trajectories`.
 ## Tests
 
 ```bash
-uv run --isolated --extra skyrl-train --extra harbor --extra skycap --extra dev pytest tests/integrations/harbor_skycap
+uv run --isolated --extra skyrl-train --extra harbor --extra skycap --extra dev pytest tests/integrations
 ```
 
 A fake Harbor trial talks HTTP to a real skycap server, which calls a mock of

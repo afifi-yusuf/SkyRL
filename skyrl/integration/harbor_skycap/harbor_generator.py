@@ -37,11 +37,14 @@ from harbor.models.agent.name import AgentName
 from harbor.models.trial.config import TrialConfig
 from harbor.trial.trial import Trial
 from loguru import logger
-from skycap import CapturePool, PathRuleError
-from skycap.paths import load_rule
 from tqdm import tqdm
 
+from skycap import CapturePool, PathRuleError
+from skycap.paths import load_rule
 from skyrl.backends.skyrl_train.inference_servers.base import ConversationType
+from skyrl.integration.harbor.trial_metrics import TrialAttempts, trial_metrics
+from skyrl.integration.harbor_skycap.compose import TrialOutcome, compose, split
+from skyrl.integration.harbor_skycap.record_index import RecordLog
 from skyrl.train.generators.base import (
     GeneratorInput,
     GeneratorInterface,
@@ -50,10 +53,6 @@ from skyrl.train.generators.base import (
 )
 from skyrl.train.generators.utils import build_vllm_cache_salt
 from skyrl.train.utils.rate_limiter import create_rate_limiter
-
-from ..harbor.trial_metrics import TrialAttempts, trial_metrics
-from .compose import TrialOutcome, compose, split
-from .record_index import RecordLog
 
 litellm.suppress_debug_info = True
 
@@ -209,15 +208,18 @@ class HarborSkycapGenerator(GeneratorInterface):
         if self._check_first_batch and not self._first_batch_done:
             self._first_batch_done = True
             if not any(outcome is not None and outcome.samples for outcome in outcomes):
+                # Where Harbor writes the trials when the template names no directory.
+                trials_dir = self._template.get("trials_dir") or TrialConfig.model_fields["trials_dir"].default
                 raise RuntimeError(
                     f"No trajectory in the first batch ({len(outcomes)}) has anything to train; each trial's "
-                    f"exception.txt and agent logs are under {self._template.get('trials_dir')}. "
+                    f"exception.txt and agent logs are under {trials_dir}. "
                     "skycap.check_first_batch=false skips this check."
                 )
 
         output = compose(
             outcomes,
             overlong_filtering=self.generator_cfg.apply_overlong_filtering,
+            timeout_mask_instance_fraction=self.generator_cfg.timeout_mask_instance_fraction,
             top_k=self.generator_cfg.sampling_params.top_k,
             sample_support=getattr(self.generator_cfg.inference_engine, "enable_return_sample_support_set", False),
             routed_experts=self._routed_experts,
@@ -296,7 +298,7 @@ class HarborSkycapGenerator(GeneratorInterface):
                 attempts.record(results)
                 exception = results.exception_info.exception_type if results.exception_info else None
                 if exception == "AgentTimeoutError":
-                    # Masked, not retried, as the sibling does.
+                    # Not retried, as the sibling does; compose masks it, alone or with its instance.
                     reward, stop_reason = 0.0, "agent_timeout"
                 elif await asyncio.to_thread(_ran_out_of_context, results):
                     # Trains with reward 0, as the sibling does.
@@ -312,6 +314,14 @@ class HarborSkycapGenerator(GeneratorInterface):
             if self.records is not None and trajectory is not None:
                 self.records.add(phase, trajectory_id, attempt, trajectory)
 
+        if stop_reason == "agent_timeout":
+            # Masked whatever skycap captured, so a capture problem below must not turn it into a retried error.
+            return TrialOutcome(
+                trajectory_id=trajectory_id,
+                samples=finished.samples,
+                stop_reason=stop_reason,
+                unbridged_calls=finished.unbridged_calls,
+            )
         if finished.status != "finished":
             # The trajectory failed inside skycap (e.g. an unattributable prompt): its samples may miss a turn.
             logger.warning(f"Trajectory {trajectory_id}: skycap status {finished.status!r}, not training on it")

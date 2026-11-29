@@ -94,7 +94,7 @@ _FEATURES = {item.name for item in dataclasses.fields(MicrobatchFeatures)}
 @pytest.fixture(autouse=True)
 def _routers(monkeypatch):
     """One router per captured layer, as model creation registers them."""
-    routers = [SimpleNamespace(layer_number=layer + 1) for layer in range(NUM_LAYERS)]
+    routers = [SimpleNamespace(layer_number=layer + 1, is_mtp_layer=False) for layer in range(NUM_LAYERS)]
     monkeypatch.setattr(RouterReplay, "global_router_replay_instances", routers)
 
 

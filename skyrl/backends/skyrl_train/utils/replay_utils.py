@@ -246,8 +246,11 @@ def install_replay_forward(routes: torch.Tensor) -> None:
         RouterReplayAction,
     )
 
-    RouterReplay.set_replay_data(list(routes.to(torch.int32).unbind(0)))
-    RouterReplay.set_global_router_replay_action(RouterReplayAction.REPLAY_FORWARD)
+    # The MTP heads' routers route on their own: vLLM captures routes for the target model's layers only.
+    instances = RouterReplay.get_instances(is_mtp_layer=False)
+    for instance, indices in zip(instances, routes.to(torch.int32).unbind(0), strict=True):
+        instance.set_target_indices(indices)
+    RouterReplay.set_global_router_replay_action(RouterReplayAction.REPLAY_FORWARD, is_mtp_layer=False)
 
 
 def setup_per_microbatch_replay_backward() -> None:
@@ -260,7 +263,7 @@ def setup_per_microbatch_replay_backward() -> None:
         RouterReplayAction,
     )
 
-    RouterReplay.set_global_router_replay_action(RouterReplayAction.REPLAY_BACKWARD)
+    RouterReplay.set_global_router_replay_action(RouterReplayAction.REPLAY_BACKWARD, is_mtp_layer=False)
 
 
 def clear_router_replay():
