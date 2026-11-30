@@ -1130,7 +1130,7 @@ class TestLaneShareGroups:
     def test_a_lane_rendezvouses_without_the_other_lanes(self, sharing_server):
         # 4 deployments x 2 workers, 2 lanes: worker 0 of deployments 0 and 2
         # (consumers 0, 4) share; deployments 1 and 3 never arrive here.
-        server = sharing_server(workers_per_replica=2, num_consumers=8, producer_lane=[0, 1], stall_timeout_s=30.0)
+        server = sharing_server(workers_per_replica=2, producer_lane=[0, 1], stall_timeout_s=30.0)
         server.reserve_serve_buffer(0, 64)
         server.begin_sync(8, list(range(8)))
         _publish(server, GI_A, GROUP_A)
@@ -1143,13 +1143,13 @@ class TestLaneShareGroups:
         assert blobs[0].data_ptr() == blobs[1].data_ptr()
 
     def test_each_lane_reserves_its_own_ring(self, sharing_server):
-        server = sharing_server(workers_per_replica=2, num_consumers=8, producer_lane=[0, 1])
+        server = sharing_server(workers_per_replica=2, producer_lane=[0, 1])
         for consumer_id in (0, 2, 4, 6):
             server.reserve_serve_buffer(consumer_id, 1024, "plan-a")
         assert sorted(server._serve_rings) == [0, 2]
 
     def test_no_table_is_the_original_grouping(self, sharing_server):
-        server = sharing_server(workers_per_replica=2, num_consumers=8)
+        server = sharing_server(workers_per_replica=2)
         server.begin_sync(8, list(range(8)))
         assert server._sharers_of(server._share_group(0)) == frozenset({0, 2, 4, 6})
 

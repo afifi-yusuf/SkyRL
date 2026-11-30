@@ -9,6 +9,7 @@ The gather-group partition itself is ``base.layerwise_groups``: it defines what 
 group index means for any ``WeightSource``, not just this transport.
 """
 
+from collections import Counter
 from collections.abc import Callable, Sequence
 from typing import Any, NamedTuple
 
@@ -112,21 +113,18 @@ class LanePlan(NamedTuple):
     """
 
     producer_lane: list[int]
-    """Per producer rank, its lane; all 0 with one lane."""
+    """Per producer rank, its lane in ``[0, num_lanes)``; all 0 with one lane."""
     num_copies: int
     """Disjoint full model copies the trainer ranks reported."""
-    lane_cap: int
-    """Most lanes that keep ``workers_per_replica`` owners of every gather
-    group; 1 with slot sharing off."""
+    num_lanes: int
+    """Lanes in use. Divides ``num_copies`` and is at most the deployment count."""
 
 
-def count_lanes(producer_lane: Sequence[int], num_consumers: int, workers_per_replica: int) -> int:
-    """Lanes in use: one per producer lane, at most one per deployment. The
-    router and the producer both derive the lane count here, from the same wire
-    data, so their share groups cannot disagree."""
-    consumers = max(1, num_consumers)
-    deployments = consumers // min(consumers, max(1, workers_per_replica or consumers))
-    return max(1, min(max(producer_lane, default=0) + 1, deployments))
+def count_lanes(producer_lane: Sequence[int]) -> int:
+    """Lanes in a shipped ``producer_lane`` table. The router and the producer
+    both derive the lane count here, from the same wire data, so their share
+    groups cannot disagree."""
+    return max(producer_lane, default=0) + 1
 
 
 def share_group_of(consumer_id: int, workers_per_replica: int, num_lanes: int) -> int:
@@ -184,6 +182,20 @@ def _check_copies(
     return num_copies
 
 
+def _lanes_keep_workers(
+    group_owners: Sequence[Sequence[int]], copy_rank: Sequence[int], num_lanes: int, workers_per_replica: int
+) -> bool:
+    """Whether every lane holds at least ``workers_per_replica`` owners of every
+    gather group when copy ``k`` is in lane ``k % num_lanes``."""
+    for g in group_owners:
+        if not g:
+            continue
+        per_lane = Counter(copy_rank[p] % num_lanes for p in g)
+        if min(per_lane[k] for k in range(num_lanes)) < workers_per_replica:
+            return False
+    return True
+
+
 def plan_producer_lanes(
     names: Sequence[str],
     name_owner_class: Sequence[int],
@@ -191,15 +203,22 @@ def plan_producer_lanes(
     group_owners: Sequence[Sequence[int]],
     rank_copies: Sequence[TrainerCopy],
     workers_per_replica: int,
+    num_deployments: int,
 ) -> LanePlan:
     """Assign each producer the lane its trainer copy serves.
 
     Deployments in lane ``k`` read only from producers in lane ``k``, so a name
     held once per trainer copy is served by every copy instead of one. The lane
-    count is capped so each lane still holds at least ``workers_per_replica``
-    owners of every group: a name every worker reads then keeps one producer
-    per worker, so no producer gains serve rings. Copies fold onto lanes by
-    ``copy_rank % num_lanes``, so every lane is a union of whole copies.
+    count is the largest that:
+
+    - divides ``num_copies``, so copy ``k`` in lane ``k % num_lanes`` gives
+      every lane the same number of whole copies;
+    - is at most ``num_deployments``, so every lane has a deployment;
+    - keeps at least ``workers_per_replica`` owners of every gather group in
+      each lane, so a name every worker reads keeps one producer per worker
+      and no producer gains serve rings.
+
+    One lane (today's routing) when none larger qualifies.
 
     Args:
         names: Every parameter name, in metadata order.
@@ -209,17 +228,21 @@ def plan_producer_lanes(
         rank_copies: Per producer rank, its ``GroupedWeightSource.trainer_copy()``.
         workers_per_replica: Consumers per inference deployment; 0 when slot
             sharing is off, which leaves one lane.
+        num_deployments: Inference deployments (``num_consumers //
+            workers_per_replica``).
 
     Raises:
         ValueError: the copies are not disjoint and full (``_check_copies``).
     """
     num_copies = _check_copies(names, name_owner_class, owner_sets, rank_copies)
-    if workers_per_replica <= 0:
-        cap = 1
-    else:
-        cap = min((len(g) // workers_per_replica for g in group_owners if g), default=num_copies)
-    num_lanes = max(1, min(num_copies, cap))
-    return LanePlan([c.copy_rank % num_lanes for c in rank_copies], num_copies, cap)
+    copy_rank = [c.copy_rank for c in rank_copies]
+    num_lanes = 1
+    if workers_per_replica > 0:
+        for lanes in range(min(num_copies, num_deployments), 1, -1):
+            if num_copies % lanes == 0 and _lanes_keep_workers(group_owners, copy_rank, lanes, workers_per_replica):
+                num_lanes = lanes
+                break
+    return LanePlan([r % num_lanes for r in copy_rank], num_copies, num_lanes)
 
 
 class RdtRouter:
@@ -290,8 +313,8 @@ class RdtRouter:
             ValueError: ``workers_per_replica`` does not divide
                 ``num_consumers``, so the deployments cannot be uniform and the
                 overlay would map two workers of one deployment onto the same
-                block index; or ``producer_lane`` is not one entry per
-                producer.
+                block index; or ``producer_lane`` is not one non-negative
+                entry per producer, or has more lanes than deployments.
         """
         self.num_producers = max(1, num_producers)
         self.num_consumers = max(1, num_consumers)
@@ -308,12 +331,22 @@ class RdtRouter:
         self._producer_lane = list(producer_lane) if producer_lane is not None else [0] * self.num_producers
         if len(self._producer_lane) != self.num_producers:
             raise ValueError(f"producer_lane has {len(self._producer_lane)} entries for {self.num_producers} producers")
-        self.num_lanes = count_lanes(self._producer_lane, self.num_consumers, self._block_consumers)
+        if min(self._producer_lane, default=0) < 0:
+            raise ValueError(f"producer_lane has a negative lane: {self._producer_lane[:8]}")
+        self.num_lanes = count_lanes(self._producer_lane)
+        deployments = self.num_consumers // self._block_consumers
+        if self.num_lanes > deployments:
+            raise ValueError(
+                f"producer_lane has {self.num_lanes} lanes for {deployments} deployment(s); "
+                "the trainer planned for a different inference fleet"
+            )
         # owner class -> lane -> its owners in that lane. Out-of-range owners
         # are left to validate().
-        lane_of = [lane % self.num_lanes for lane in self._producer_lane]
         self._lane_owners = [
-            [[p for p in row if 0 <= p < self.num_producers and lane_of[p] == k] for k in range(self.num_lanes)]
+            [
+                [p for p in row if 0 <= p < self.num_producers and self._producer_lane[p] == k]
+                for k in range(self.num_lanes)
+            ]
             for row in self._owner_sets
         ]
         names = list(names or [])

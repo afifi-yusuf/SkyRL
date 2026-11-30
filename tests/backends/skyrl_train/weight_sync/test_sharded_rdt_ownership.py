@@ -484,6 +484,11 @@ class TestMegatronTrainerCopy:
             (16, 1, 1, 8, 2),
             # Dense DP4/TP2/CP2: EDP = 16 > DP×CP = 8, so every TP group is a copy.
             (4, 2, 2, 1, 8),
+            # Counts need not divide. TP3/DP2 with EP2: EDP = 3 > DP×CP = 2; a
+            # TP group of 3 still spans both EP ranks.
+            (2, 3, 1, 2, 2),
+            # TP2/DP3 with EP3: EDP = 2 < DP×CP = 3; an EP group of 3 still spans both TP ranks.
+            (3, 2, 1, 3, 2),
         ],
     )
     def test_copies(self, monkeypatch, dp, tp, cp, ep, num_copies):

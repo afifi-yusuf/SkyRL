@@ -222,7 +222,6 @@ class _RDTProducerServer:
         served_names: list[str] | None = None,
         stall_timeout_s: float = DEFAULT_STALL_TIMEOUT_S,
         workers_per_replica: int = 0,
-        num_consumers: int = 0,
         producer_lane: list[int] | None = None,
     ) -> None:
         import gc
@@ -278,7 +277,7 @@ class _RDTProducerServer:
         # singleton and this degenerates to the unshared serve path.
         self._share_width = max(0, int(workers_per_replica))
         # Lanes, derived from the same wire data as the router's.
-        self._num_lanes = count_lanes(producer_lane or [], num_consumers, self._share_width)
+        self._num_lanes = count_lanes(producer_lane or [])
         self._consumer_ids: set[int] | None = None
         self._sharing_active = False
         self._sharers: dict[int, frozenset] = {}  # group -> members
@@ -1123,22 +1122,24 @@ class SkyRLShardedRDTTrainerWeightTransferEngine(TrainerWeightTransferEngine[Sky
                 union.update(self._owner_sets[c])
             group_owners.append(sorted(union))
             pos += len(g)
+        ii = self._init_info
+        num_deployments = ii.num_consumers // ii.workers_per_replica if ii.workers_per_replica > 0 else 1
         plan = plan_producer_lanes(
             [m.name for m in self._meta],
             self._name_owner_class,
             self._owner_sets,
             group_owners,
             rank_copies,
-            self._init_info.workers_per_replica,
+            ii.workers_per_replica,
+            num_deployments,
         )
         if rank == 0:
             logger.info(
-                "[rdt-config] trainer copies=%d -> %d lane(s) "
-                "(lane cap %d = min owners per gather group // workers_per_replica=%d)",
+                "[rdt-config] trainer copies=%d, deployments=%d, workers_per_replica=%d -> %d lane(s)",
                 plan.num_copies,
-                max(plan.producer_lane) + 1,
-                plan.lane_cap,
-                self._init_info.workers_per_replica,
+                num_deployments,
+                ii.workers_per_replica,
+                plan.num_lanes,
             )
         return plan.producer_lane
 
@@ -1276,7 +1277,6 @@ class SkyRLShardedRDTTrainerWeightTransferEngine(TrainerWeightTransferEngine[Sky
             gather_lookahead=ii.gather_lookahead,
             stall_timeout_s=ii.stall_timeout_s,
             workers_per_replica=ii.workers_per_replica,
-            num_consumers=ii.num_consumers,
             producer_lane=self._producer_lane,
         )
 

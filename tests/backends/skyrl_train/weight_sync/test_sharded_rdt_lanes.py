@@ -48,8 +48,10 @@ class _Layout:
             pos += glen
         return out
 
-    def plan(self, wpr):
-        return plan_producer_lanes(self.names, self.classes, self.owner_sets, self.group_owners(), self.copies, wpr)
+    def plan(self, wpr, deployments):
+        return plan_producer_lanes(
+            self.names, self.classes, self.owner_sets, self.group_owners(), self.copies, wpr, deployments
+        )
 
     def router(self, num_consumers, wpr, producer_lane=None):
         return RdtRouter(
@@ -146,42 +148,55 @@ class TestHelpers:
     def test_sharing_off_is_identity(self):
         assert [share_group_of(c, 0, 6) for c in range(10)] == list(range(10))
 
-    def test_lanes_cap_at_the_deployment_count(self):
-        assert count_lanes([0, 1, 2, 3, 4, 5], 640, 8) == 6
-        assert count_lanes([0, 1, 2, 3, 4, 5], 32, 8) == 4
-        assert count_lanes([0, 1, 2, 3, 4, 5], 8, 8) == 1
-        assert count_lanes([0, 1, 2, 3, 4, 5], 640, 0) == 1
-        assert count_lanes([], 640, 8) == 1
+    def test_count_lanes_reads_the_table(self):
+        assert count_lanes([0, 1, 2, 3, 4, 5]) == 6
+        assert count_lanes([0, 0, 1, 1]) == 2
+        assert count_lanes([0] * 8) == 1
+        assert count_lanes([]) == 1
 
 
 class TestPlan:
     def test_glm_dp6_gets_six_lanes(self):
         layout = _glm_layout()
-        plan = layout.plan(8)
+        plan = layout.plan(8, 80)
         assert plan.producer_lane == [c.copy_rank for c in layout.copies]
-        assert (plan.num_copies, plan.lane_cap) == (6, 12)
+        assert (plan.num_copies, plan.num_lanes) == (6, 6)
 
     def test_one_copy_is_one_lane(self):
         layout = _glm_layout(dp=1)
-        assert layout.plan(8).producer_lane == [0] * layout.num_producers
+        assert layout.plan(8, 80).producer_lane == [0] * layout.num_producers
 
     def test_sharing_off_is_one_lane(self):
         layout = _glm_layout()
-        assert layout.plan(0) == ([0] * layout.num_producers, 6, 1)
+        assert layout.plan(0, 80) == ([0] * layout.num_producers, 6, 1)
+
+    @pytest.mark.parametrize("deployments,num_lanes", [(80, 6), (7, 6), (5, 3), (4, 3), (3, 3), (2, 2), (1, 1)])
+    def test_lanes_divide_the_copies_within_the_deployments(self, deployments, num_lanes):
+        layout = _glm_layout()
+        plan = layout.plan(8, deployments)
+        assert plan.num_lanes == num_lanes
+        assert plan.producer_lane == [c.copy_rank % num_lanes for c in layout.copies]
 
     def test_the_cap_keeps_one_owner_per_worker(self):
         """Dense DP2 over 16 ranks: 8 workers fit two lanes of 8 owners; 16
         workers do not, so the plan keeps one lane rather than doubling rings."""
         layout = _dense_layout(16, dp=2)
-        assert layout.plan(8).producer_lane == [r // 8 for r in range(16)]
-        assert _dense_layout(16, dp=2, wpr=16).plan(16) == ([0] * 16, 2, 1)
+        assert layout.plan(8, 16).producer_lane == [r // 8 for r in range(16)]
+        assert _dense_layout(16, dp=2, wpr=16).plan(16, 16) == ([0] * 16, 2, 1)
 
     def test_the_cap_folds_copies_onto_fewer_lanes(self):
         # Dense DP4 over 16 ranks with 8 workers: 4 copies, but only 2 lanes
         # keep 8 owners each.
-        plan = _dense_layout(16, dp=4).plan(8)
+        plan = _dense_layout(16, dp=4).plan(8, 16)
         assert plan.producer_lane == [(r // 4) % 2 for r in range(16)]
-        assert (plan.num_copies, plan.lane_cap) == (4, 2)
+        assert (plan.num_copies, plan.num_lanes) == (4, 2)
+
+    def test_uneven_copies_per_lane_are_rejected(self):
+        """Copies fold onto lanes only when the lanes get equal shares. Dense
+        DP5 x 8 ranks, 12 workers, 3 deployments: 3 lanes would hold 16/16/8
+        owners (the last below 12 workers) and 2 lanes 24/16, so both are
+        refused and the plan keeps one lane."""
+        assert _dense_layout(40, dp=5, wpr=12).plan(12, 3) == ([0] * 40, 5, 1)
 
 
 class TestPlanRejectsBadCopies:
@@ -194,20 +209,20 @@ class TestPlanRejectsBadCopies:
         # Expert 3 is held only by copy 0.
         layout.owner_sets[1 + 3] = [3]
         with pytest.raises(ValueError, match=r"trainer copies \[1\] of 2 do not hold 'model.layers.0.mlp.experts.3.w'"):
-            layout.plan(wpr)
+            layout.plan(wpr, 8)
 
     @pytest.mark.parametrize("wpr", [8, 0])
     def test_disagreeing_num_copies(self, wpr):
         layout = _glm_layout(dp=2, pp=1, layers_per_stage=1)
         layout.copies[0] = TrainerCopy(0, 4)
         with pytest.raises(ValueError, match=r"disagree on num_copies: 2 on ranks \[1, 2,.*; 4 on ranks \[0\]"):
-            layout.plan(wpr)
+            layout.plan(wpr, 8)
 
     def test_an_out_of_range_copy_rank(self):
         layout = _glm_layout(dp=2, pp=1, layers_per_stage=1)
         layout.copies[5] = TrainerCopy(2, 2)
         with pytest.raises(ValueError, match=r"copy_rank out of range \[0, 2\) \(rank, copy_rank\): \[\(5, 2\)\]"):
-            layout.plan(8)
+            layout.plan(8, 8)
 
 
 class TestParity:
@@ -226,11 +241,11 @@ class TestParity:
                 assert none.producer_for(c, n) == zeros.producer_for(c, n) == want
                 assert none.share_group(c) == c % wpr
 
-    def test_one_deployment_ignores_the_table(self):
+    def test_one_deployment_is_one_lane(self):
         layout = _glm_layout(dp=6, layers_per_stage=1)
-        plan = layout.plan(8)
+        plan = layout.plan(8, 1)
         one = layout.router(8, 8, plan.producer_lane)
-        assert one.num_lanes == 1
+        assert plan.num_lanes == one.num_lanes == 1
         for c in range(8):
             for n in layout.names:
                 assert one.producer_for(c, n) == _historical(one, c, n, 8)
@@ -248,7 +263,7 @@ class TestGlm1024:
         assert max(old_readers[k] for k in old_readers if k[1] in experts) == 80
         assert len({p for p, _ in old_readers}) < layout.num_producers
 
-        new = layout.router(n_cons, wpr, layout.plan(wpr).producer_lane)
+        new = layout.router(n_cons, wpr, layout.plan(wpr, n_cons // wpr).producer_lane)
         assert new.num_lanes == 6
         readers, rings = _serve_stats(new, layout, n_cons, wpr)
         assert len({p for p, _ in readers}) == layout.num_producers == 384
@@ -264,22 +279,48 @@ class TestDenseNoRingGrowth:
         layout = _dense_layout(num_producers, dp, wpr=wpr)
         n_cons = wpr * 16
         _, old_rings = _serve_stats(layout.router(n_cons, wpr), layout, n_cons, wpr)
-        new = layout.router(n_cons, wpr, layout.plan(wpr).producer_lane)
+        new = layout.router(n_cons, wpr, layout.plan(wpr, n_cons // wpr).producer_lane)
         _, rings = _serve_stats(new, layout, n_cons, wpr)
         assert max(len(r) for r in rings.values()) <= max(len(r) for r in old_rings.values())
         if dp == 1:
             assert new.num_lanes == 1
 
 
+class TestLanesNotDividingCopies:
+    """A lane count that does not divide the copies would give some lanes fewer
+    owners than workers, and those lanes' producers more serve rings. The plan
+    takes the largest divisor instead; rings never exceed one-lane routing."""
+
+    @pytest.mark.parametrize(
+        "num_producers,dp,wpr,deployments,num_lanes",
+        [
+            # 5 copies x 8 owners: 3 lanes would be 16/16/8 owners for 12 workers.
+            (40, 5, 12, 3, 1),
+            # 6 copies x 8 owners: 4 lanes would be 16/16/8/8; 3 lanes are 16 each.
+            (48, 6, 12, 4, 3),
+        ],
+    )
+    def test_rings_never_exceed_one_lane(self, num_producers, dp, wpr, deployments, num_lanes):
+        layout = _dense_layout(num_producers, dp, wpr=wpr)
+        n_cons = wpr * deployments
+        plan = layout.plan(wpr, deployments)
+        assert plan.num_lanes == num_lanes
+        lane_of_copy = {c.copy_rank: plan.producer_lane[p] for p, c in enumerate(layout.copies)}
+        assert set(Counter(lane_of_copy.values()).values()) == {dp // num_lanes}
+        _, old_rings = _serve_stats(layout.router(n_cons, wpr), layout, n_cons, wpr)
+        _, rings = _serve_stats(layout.router(n_cons, wpr, plan.producer_lane), layout, n_cons, wpr)
+        assert max(len(r) for r in rings.values()) <= max(len(r) for r in old_rings.values()) == 1
+
+
 class TestUnevenDeployments:
-    @pytest.mark.parametrize("deployments", [7, 4])
-    def test_routes_stay_owned_and_consistent(self, deployments):
+    @pytest.mark.parametrize("deployments,num_lanes", [(7, 6), (4, 3)])
+    def test_routes_stay_owned_and_consistent(self, deployments, num_lanes):
         layout = _glm_layout(dp=6, layers_per_stage=1)
         wpr = 8
         n_cons = wpr * deployments
         _, old_rings = _serve_stats(layout.router(n_cons, wpr), layout, n_cons, wpr)
-        r = layout.router(n_cons, wpr, layout.plan(wpr).producer_lane)
-        assert r.num_lanes == min(6, deployments)
+        r = layout.router(n_cons, wpr, layout.plan(wpr, deployments).producer_lane)
+        assert r.num_lanes == num_lanes
         readers, rings = _serve_stats(r, layout, n_cons, wpr)
         assert all(p in r.owners(n) for p, n in readers)
         assert max(len(g) for g in rings.values()) <= max(len(g) for g in old_rings.values())
@@ -303,7 +344,7 @@ class TestSharersRouteIdentically:
     def test_same_group_same_producer(self, layout, deployments):
         wpr = 8
         n_cons = wpr * deployments
-        r = layout.router(n_cons, wpr, layout.plan(wpr).producer_lane)
+        r = layout.router(n_cons, wpr, layout.plan(wpr, deployments).producer_lane)
         by_group: dict[int, list[int]] = defaultdict(list)
         for c in range(n_cons):
             by_group[r.share_group(c)].append(c)
@@ -317,6 +358,14 @@ class TestRouterTable:
     def test_wrong_length_table_is_rejected(self):
         with pytest.raises(ValueError, match="producer_lane has 3 entries for 4 producers"):
             RdtRouter(4, 16, None, None, ["a"], [1], workers_per_replica=8, producer_lane=[0, 1, 0]).validate()
+
+    def test_more_lanes_than_deployments_are_rejected(self):
+        with pytest.raises(ValueError, match="producer_lane has 3 lanes for 2 deployment"):
+            RdtRouter(3, 16, None, None, ["a"], [1], workers_per_replica=8, producer_lane=[0, 1, 2])
+
+    def test_a_negative_lane_is_rejected(self):
+        with pytest.raises(ValueError, match="producer_lane has a negative lane"):
+            RdtRouter(2, 16, None, None, ["a"], [1], workers_per_replica=8, producer_lane=[0, -1])
 
     def test_a_lane_without_owners_is_rejected(self):
         # Name "b" is held only by producer 0, so lane 1 cannot serve it.
