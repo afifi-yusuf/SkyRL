@@ -565,6 +565,28 @@ count, with the pack work flat too. Sharing alone would be 12/22/40 -- at R>1 mo
 of a producer's ring count comes from distinct worker indices, not from replicas
 of one, which is what the overlay fixes.
 
+### Lanes: spreading deployments over trainer copies
+
+The overlay alone sends worker w of every deployment to the same producer, so a
+name the trainer holds once per data-parallel copy (an EP rank's experts) is
+served by one copy while the others idle. Lanes add trainer copies as a routing
+axis:
+
+- `GroupedWeightSource.trainer_copy()` returns `TrainerCopy(copy_rank, num_copies)`.
+  Megatron's stacked source uses the smaller of the DP×CP and expert-DP groups;
+  whole-model sources (FSDP, `RdtMegatronWeightSource`) make every rank a copy.
+- `_resolve_ownership` all-gathers the copies with the ownership masks, and
+  `plan_producer_lanes` picks `num_lanes`: the largest value that divides
+  `num_copies`, is at most the deployment count, and keeps at least
+  `workers_per_replica` owners of every gather group in each lane (so no producer
+  gains serve rings). Otherwise one lane, which is the routing above.
+- Copy `k` is in lane `k % num_lanes`; deployment `d` pulls only from lane
+  `d % num_lanes`. The trainer ships `producer_lane` (one entry per producer) to the
+  consumers and the sidecars; both derive the lane count (`count_lanes`) and the share
+  group (`share_group_of` = worker index within the lane) from that one table.
+- Inconsistent copies, a lane with no owner of some name, or more lanes than
+  deployments raise at init.
+
 `_RDTProducerServer` carries a **stall watchdog** (`stall_timeout_s`, default 300s,
 `SKYRL_RDT_STALL_TIMEOUT_S`). Without it, a consumer that stops pulling mid-sync never
 sends its `free_group` signals, the three waits block forever, and every trainer rank
@@ -708,6 +730,7 @@ The CPU tests do **not** import `NewInferenceWorkerWrap`. Any change to the work
 |--------|-----|
 | A `WeightSource` (`sources.py` or `rdt_send.py`) | `test_sources.py` + `test_sharded_rdt_source.py` (CPU), GPU `test_weight_sync.py`, and — for Megatron — GPU `test_megatron_weight_source.py` |
 | RDT ownership (`held_names`, PP/EP locality, `_qkv_index_device_ctx`) | `test_sharded_rdt_ownership.py` (CPU) — run under **both** the `fsdp` and `megatron` extras; the QKV cases only execute under `megatron`. It imports `skyrl` at module scope on purpose: `disable_flash_attn_cute()` must run before anything reaches megatron-bridge |
+| Lanes (`trainer_copy`, `plan_producer_lanes`, `RdtRouter` lane routing, share groups) | `test_sharded_rdt_lanes.py` (CPU, torch only) + `test_sharded_rdt_producer.py::TestResolveLanes` / `TestLaneShareGroups` + `test_sharded_rdt_ownership.py::TestMegatronTrainerCopy` |
 | `control_plane.py`, especially the init rewrites | `test_control_plane.py` (CPU) **and** GPU `test_weight_sync.py` |
 | `weight_senders.py` / a trainer engine | `test_weight_senders.py` (CPU) **and** GPU `test_weight_sync.py` |
 | `register.py` (either factory) | `test_registration.py` (CPU) — it *resolves* each entry, not just membership |
