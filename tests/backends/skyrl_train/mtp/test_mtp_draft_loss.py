@@ -1,6 +1,6 @@
 """CPU tests for the hard-label MTP draft loss (cross-entropy on the generated tokens): the target shift in the packed
-log-prob helpers (CP=1 and CP=2 layouts), its alignment to the action tokens, and the pipeline stages that lay out
-the token ids.
+log-prob helpers (CP=1 and CP=2 layouts), its alignment to the action tokens, and its per-depth token counts. The
+pipeline stages that lay out the token ids are covered in ``distributed/test_rank_microbatch.py``.
 
 uv run --isolated --extra dev pytest tests/backends/skyrl_train/mtp/test_mtp_draft_loss.py
 """
@@ -17,7 +17,6 @@ from skyrl.backends.skyrl_train.mtp.draft_loss import (
     mtp_draft_token_counts,
     segment_real_lengths,
 )
-from skyrl.backends.skyrl_train.mtp.hidden_capture import stage_needs_input_ids
 from skyrl.train.config.config import MTPLossType
 
 # CPU CI also runs these tests without the megatron extra; the tests that need it skip.
@@ -25,6 +24,10 @@ try:
     import megatron.core.parallel_state as mpu
 
     from skyrl.backends.skyrl_train.distributed.megatron import model_utils
+    from skyrl.backends.skyrl_train.distributed.megatron.rank_microbatch import (
+        HostMicrobatch,
+        LossTensors,
+    )
 
     _has_megatron = True
 except ImportError:
@@ -115,18 +118,6 @@ def test_targets_without_a_head_position_are_invalid():
     torch.testing.assert_close(lp, torch.tensor([[0.0, 4.0, 5.0, 6.0, 7.0]]))
 
 
-@pytest.mark.megatron
-@pytest.mark.skipif(not _has_megatron, reason="megatron-core not installed")
-@pytest.mark.parametrize(
-    "first, last, mtp, expected",
-    [(True, False, False, True), (False, True, False, False), (False, True, True, True), (False, False, True, False)],
-)
-def test_the_last_pipeline_stage_lays_out_token_ids_for_the_mtp_block(monkeypatch, first, last, mtp, expected):
-    monkeypatch.setattr(mpu, "is_pipeline_first_stage", lambda ignore_virtual: first)
-    monkeypatch.setattr(mpu, "is_pipeline_last_stage", lambda ignore_virtual: last)
-    assert stage_needs_input_ids(mtp) == expected
-
-
 def test_distribution_valid_mask_keeps_each_segments_leading_valid_tokens():
     """The count sums distribution_valid_lengths; the loss masks that many tokens from each padded segment start."""
     attention_mask = torch.tensor([[0, 1, 1, 1, 0, 0], [1, 0, 1, 1, 1, 1]])
@@ -153,12 +144,23 @@ def test_distribution_valid_mask_keeps_each_segments_leading_valid_tokens():
 )
 def test_draft_token_counts_cover_every_microbatch_and_dp_rank(monkeypatch, loss_type, packed, expected):
     """The per-depth denominators every microbatch's draft loss shares, so the losses add up to the token mean."""
+
+    def host(attention_mask, loss_mask):
+        attention_mask = torch.tensor([attention_mask])
+        return HostMicrobatch(
+            sequences=torch.zeros_like(attention_mask),
+            attention_mask=attention_mask,
+            position_ids=torch.zeros_like(attention_mask),
+            num_actions=3,
+            loss=LossTensors(loss_mask=loss_mask),
+        )
+
     micro_batches = [
         # 4 real tokens (positions 4-7), 3 actions. Hard label, depth 0 (shift 2): action 0's head position (3)
         # is padding, so 2 count; depth 1: 1. Distribution: every position with a real target, 4 - (depth + 1).
-        dict(attention_mask=torch.tensor([[0, 0, 0, 0, 1, 1, 1, 1]]), loss_mask=torch.ones(1, 3), num_actions=3),
+        host([0, 0, 0, 0, 1, 1, 1, 1], torch.ones(1, 3)),
         # A padding microbatch, as token-based batching builds it: one real token, nothing to score.
-        dict(attention_mask=torch.tensor([[1, 0, 0, 0, 0, 0, 0, 0]]), loss_mask=torch.zeros(1, 3), num_actions=3),
+        host([1, 0, 0, 0, 0, 0, 0, 0], torch.zeros(1, 3)),
     ]
     dp_size = 2  # every DP rank holding the same counts
     monkeypatch.setattr(mpu, "get_data_parallel_group", lambda with_context_parallel: None)
