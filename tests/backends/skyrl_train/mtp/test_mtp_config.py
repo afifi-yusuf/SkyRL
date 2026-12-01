@@ -4,6 +4,7 @@ uv run --isolated --extra dev pytest tests/train/test_mtp_config.py
 """
 
 import pytest
+from loguru import logger
 from omegaconf import OmegaConf
 
 from skyrl.train.config import (
