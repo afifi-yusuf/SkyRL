@@ -189,6 +189,11 @@ class RdtMegatronWeightSource(MegatronWeightSource, GroupedWeightSource):
         return whole_model_copy()
 
 
+class MtpAliasNameError(ValueError):
+    """The bridge exports a name under the MTP layer's key from a task outside the MTP layer (see
+    ``MegatronStackedWeightSource._mtp_layer_names``). ``sharded_rdt`` does not support such a model with MTP."""
+
+
 @dataclass(frozen=True)
 class _ExpertLayer:
     """One locally-held MoE layer's expert-stack plan.
@@ -761,14 +766,12 @@ class MegatronStackedWeightSource(GroupedWeightSource):
     def _mtp_layer_names(self, non_expert: list, layers: dict) -> tuple:
         """``(keys, names)``: the ``_stack_key`` of each MTP layer, and the checkpoint names its own tasks map to.
 
-        The walk uses them to drop the alias names of some bridges. The export hooks of DeepSeek-V3 and
+        The walk uses them to refuse the alias names of some bridges. The export hooks of DeepSeek-V3 and
         GLM-4.7-Flash (``maybe_modify_converted_hf_weight``) add ``model.layers.<N>.embed_tokens.weight`` to the
         embedding task and ``model.layers.<N>.shared_head.head.weight`` to the output layer task, where ``<N>``
         is the MTP layer. These names carry the MTP layer's key, but they stream before decoder layer 0, and at
-        pp>1 the first stage produces one of them. Sent, they split the MTP group in two (not group-contiguous)
-        or put it on two stages (a demotion). They are copies of ``model.embed_tokens.weight`` and
-        ``lm_head.weight``: the drafter shares both modules with the target, and the engine's bake refuses a
-        drafter that does not.
+        pp>1 the first stage produces one of them. They split the MTP group in two (not group-contiguous) or
+        put it on two stages (a demotion), so the walk raises :class:`MtpAliasNameError` on the first one.
 
         ``non_expert`` is the full task list, which every rank builds identically, so a stage that holds no MTP
         task still knows the keys. No MTP task means no lookup.
@@ -882,9 +885,12 @@ class MegatronStackedWeightSource(GroupedWeightSource):
                 key = _stack_key(name)
                 if key in mtp_keys and not mtp_started:
                     if name not in mtp_names:
-                        # A copy of the embedding or LM head that the bridge's export hook adds under the MTP
-                        # layer's name (see _mtp_layer_names). It is not sent.
-                        continue
+                        raise MtpAliasNameError(
+                            f"sharded_rdt cannot sync the MTP drafter of this model: the bridge exports {name!r}, "
+                            "a copy of the embedding or LM head under the MTP layer's name, outside the MTP "
+                            "layer's group (DeepSeek-V3 and GLM-4.7-Flash do this). Use the nccl or delta weight "
+                            "sync backend, or set trainer.mtp.enabled=false."
+                        )
                     mtp_started = True
                 if key is None and (prev_key is not None or later_stage):
                     post_names.append(name)
@@ -1310,6 +1316,8 @@ def make_megatron_weight_source(bridge: Any, module: Any, dtype: torch.dtype) ->
                     "[rdt] dense model at pp==1: PP-local serving would narrow nothing "
                     "and there are no experts to stack; using plain RdtMegatronWeightSource"
                 )
+        except MtpAliasNameError:
+            raise  # the plain source streams the same names, and would fail the group-contiguity check
         except Exception:  # noqa: BLE001
             logger.warning("[rdt] stacked-source probe failed; using plain RdtMegatronWeightSource", exc_info=True)
     return RdtMegatronWeightSource(bridge, module, dtype)

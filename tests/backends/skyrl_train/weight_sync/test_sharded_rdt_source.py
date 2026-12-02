@@ -467,10 +467,12 @@ class TestMtpExperts:
     def test_the_walk_is_the_partition_for_each_bridges_mtp_names(self, bridge, n_mtp, moe, hybrid):
         """Through the real mapping registry and export hook, at pp=1: the walk's batches are ``layerwise_groups``
         over its metadata, head included, and every name the tasks map to is sent once, with no layer's experts
-        keyed onto another's. The copies of the embedding and LM head that the DeepSeek-V3 and GLM-4.7-Flash
-        hooks add under the MTP layer's name are not sent."""
+        keyed onto another's. The DeepSeek-V3 and GLM-4.7-Flash hooks add copies of the embedding and LM head
+        under the MTP layer's name, outside its group: the walk refuses those."""
         pytest.importorskip("megatron.bridge", reason="needs the megatron extra")
         from megatron.bridge.models.conversion.utils import extract_sort_key
+
+        from skyrl.backends.skyrl_train.weight_sync.sharded_rdt import rdt_send
 
         module, cls = bridge.rsplit(".", 1)
         bridge_cls = getattr(importlib.import_module(f"megatron.bridge.models.{module}"), cls)
@@ -501,7 +503,12 @@ class TestMtpExperts:
             (name, torch.zeros(2)) for t in conversion_tasks for name in exported_names(t)
         )
         streamed = {name for t in tasks for name in exported_names(t)}
-        assert bool(streamed.intersection(aliases)) == (cls in ("DeepSeekV3Bridge", "GLM47FlashBridge"))
+        if cls in ("DeepSeekV3Bridge", "GLM47FlashBridge"):
+            assert streamed.issuperset(aliases)
+            with pytest.raises(rdt_send.MtpAliasNameError, match="embed_tokens"):
+                src.metadata
+            return
+        assert not streamed.intersection(aliases)
 
         meta = [m.name for m in src.metadata]
         assert [names for names, _ in src.iter_groups()] == layerwise_groups(meta)
