@@ -543,6 +543,36 @@ class TestMtpExperts:
             rdt_send.make_megatron_weight_source(bridge, None, torch.bfloat16), rdt_send.RdtMegatronWeightSource
         )
 
+    def test_a_demoted_source_with_an_mtp_head_raises(self, monkeypatch):
+        """A demoted source falls back to the plain source, which is not group-contiguous with MTP. With an MTP
+        head the factory raises and names the layout; without one it still falls back."""
+        from skyrl.backends.skyrl_train.weight_sync.sharded_rdt import rdt_send
+
+        class _Demoted:
+            _EXPERT_PRED = rdt_send.MegatronStackedWeightSource._EXPERT_PRED
+            _demoted = True  # as after held_names() finds a gather group on two pipeline stages
+
+            def __init__(self, bridge, module, dtype):
+                pass
+
+            def held_names(self):
+                return None
+
+        monkeypatch.setattr(rdt_send, "MegatronStackedWeightSource", _Demoted)
+        tasks = [
+            self._task("decoder.layers.0.mlp.experts.linear_fc1.weight0"),
+            self._task("mtp.layers.0.eh_proj.weight"),
+        ]
+        for t in tasks:
+            t.mapping = SimpleNamespace()
+        bridge = SimpleNamespace(get_conversion_tasks=lambda module: tasks)
+        with pytest.raises(rdt_send.MtpSourceError, match="pipeline parallel size > 1"):
+            rdt_send.make_megatron_weight_source(bridge, None, torch.bfloat16)
+        tasks.pop()  # no MTP head: the demoted source falls back to the plain source
+        assert isinstance(
+            rdt_send.make_megatron_weight_source(bridge, None, torch.bfloat16), rdt_send.RdtMegatronWeightSource
+        )
+
     def test_lora_merges_each_layers_own_adapters(self):
         """Adapters are keyed by the wrapped linear's Megatron name: an MTP head's are not decoder layer 0's."""
         from skyrl.backends.skyrl_train.weight_sync.sharded_rdt.rdt_send import (

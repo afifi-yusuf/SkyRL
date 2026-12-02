@@ -462,8 +462,10 @@ Three source flavors, chosen by `make_megatron_weight_source` / `make_fsdp_weigh
   skips). Without it every rank materializes the whole model under PP; this is the actual
   OOM fix, measured on Qwen3-32B at tp4/pp2 (70.56 GiB) and tp8/pp2 (73.06 GiB) of 79.18.
 - `RdtMegatronWeightSource` — the whole-model fallback, taken on four conditions
-  (`_demoted`: a gather group spans PP stages, i.e. tied embeddings or MTP; grouped-export
-  archs; `etp != 1`; dense at `pp == 1`).
+  (`_demoted`: a gather group spans PP stages, i.e. tied embeddings; grouped-export
+  archs; `etp != 1`; dense at `pp == 1`). An MTP layer does not demote the source. A model
+  with MTP tasks whose source demotes has no fallback, because the plain source is not
+  group-contiguous with MTP: `make_megatron_weight_source` raises `MtpSourceError`.
 
 **PP/EP locality cannot be shared with the push backends.** It needs per-rank ownership,
 so only a pull backend can consume a PP-local source: NCCL broadcasts from rank 0, IPC

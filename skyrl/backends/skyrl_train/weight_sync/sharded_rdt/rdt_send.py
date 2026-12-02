@@ -189,9 +189,14 @@ class RdtMegatronWeightSource(MegatronWeightSource, GroupedWeightSource):
         return whole_model_copy()
 
 
-class MtpAliasNameError(ValueError):
+class MtpSourceError(ValueError):
+    """``sharded_rdt`` has no weight source for this model with its MTP layer. ``make_megatron_weight_source``
+    raises it: its fallback, the plain source, is not group-contiguous with MTP."""
+
+
+class MtpAliasNameError(MtpSourceError):
     """The bridge exports a name under the MTP layer's key from a task outside the MTP layer (see
-    ``MegatronStackedWeightSource._mtp_layer_names``). ``sharded_rdt`` does not support such a model with MTP."""
+    ``MegatronStackedWeightSource._mtp_layer_names``)."""
 
 
 @dataclass(frozen=True)
@@ -278,10 +283,13 @@ class MegatronStackedWeightSource(GroupedWeightSource):
     all-gathers experts (only this coordinate's experts are materialized,
     also declared through ``held_names()``; foreign experts yield ``None``).
     The RDT consumers route every pull to a rank that holds the data. Layouts
-    this cannot serve (a gather group produced by two stages: tied embeddings,
-    MTP) demote the source, and ``make_megatron_weight_source`` delegates to
+    this cannot serve (a gather group produced by two stages: tied embeddings)
+    demote the source, and ``make_megatron_weight_source`` delegates to
     :class:`RdtMegatronWeightSource` — naive whole-model extraction, also
-    reachable explicitly via ``SKYRL_RDT_STACKED_EXPERTS=0``.
+    reachable explicitly via ``SKYRL_RDT_STACKED_EXPERTS=0``. An MTP layer does
+    not demote the source: it is one group on the last stage. A model with MTP
+    tasks whose source demotes for another reason has no fallback, and
+    ``make_megatron_weight_source`` raises :class:`MtpSourceError`.
     """
 
     _EXPERT_PRED = ".experts.linear_fc"  # model_bridge.py uses the same predicate
@@ -972,7 +980,7 @@ class MegatronStackedWeightSource(GroupedWeightSource):
         The exchange doubles as the ownership probe: a PP-local export yields
         exactly the names its stage holds, so this is ownership at HF-NAME
         granularity — the only granularity that can tell whether one gather group
-        is produced by two stages (tied embeddings, MTP). ``held_names`` acts on
+        is produced by two stages (tied embeddings). ``held_names`` acts on
         that.
         """
         _pp_size, my_pp = self._pp_geometry()
@@ -1062,7 +1070,7 @@ class MegatronStackedWeightSource(GroupedWeightSource):
           from two stages cannot be served per-stage (each owner would publish
           half while the consumers' plan expects the whole), so discovering one
           DEMOTES the source to gather-to-all — the layouts that do this (tied
-          embeddings, MTP) are small models where the gather is not the
+          embeddings) are small models where the gather is not the
           bottleneck.
         * EP-local: within those groups, the replicated names plus this rank's
           own experts. Ownership derives from the assembled names alone (per-
@@ -1090,7 +1098,7 @@ class MegatronStackedWeightSource(GroupedWeightSource):
         if shared:
             logger.warning(
                 "[stacked-source] gather groups %s are produced by more than one pipeline "
-                "stage (tied embeddings / MTP), which this source cannot serve per-stage. "
+                "stage (tied embeddings), which this source cannot serve per-stage. "
                 "Demoting: make_megatron_weight_source delegates to the plain RdtMegatronWeightSource "
                 "(naive whole-model extraction, correct but slower).",
                 shared[:4],
@@ -1274,7 +1282,7 @@ def make_megatron_weight_source(bridge: Any, module: Any, dtype: torch.dtype) ->
             # At pp==1 the stacked source degenerates to the plain
             # filtered==full export, so the simpler path is kept. The `_demoted`
             # check below still catches layouts a stage cannot serve alone (tied
-            # embeddings, MTP).
+            # embeddings).
             # An MTP head needs the stacked source's ordering: the bridge streams ``mtp.layers.<i>`` with decoder
             # layer i and the head's un-indexed names mid-stream, which is not group-contiguous; the stacked
             # source streams the MTP tasks after the decoder layers and holds the post block back.
@@ -1292,10 +1300,18 @@ def make_megatron_weight_source(bridge: Any, module: Any, dtype: torch.dtype) ->
                     logger.info("[rdt] stacked expert source with LoRA stack-merge (etp=1)")
                 src = MegatronStackedWeightSource(bridge, module, dtype)
                 # pp>1: run the shared-group discovery NOW (one metadata
-                # walk, rank-identical on every rank) so a tied-embeddings/
-                # MTP layout delegates to the plain source here instead of
+                # walk, rank-identical on every rank) so a tied-embeddings
+                # layout delegates to the plain source here instead of
                 # failing mid-init. At pp==1 this returns without work.
                 src.held_names()
+                if src._demoted and has_mtp:
+                    # The plain source streams the bridge's order, which is not group-contiguous with MTP.
+                    raise MtpSourceError(
+                        "sharded_rdt cannot sync this model with its MTP layer at pipeline parallel size > 1: a "
+                        "gather group spans pipeline stages (for example tied embeddings), and the whole-model "
+                        "fallback source is not group-contiguous with MTP. Use pipeline parallel size 1, the "
+                        "nccl or delta weight sync backend, or set trainer.mtp.enabled=false."
+                    )
                 if src._demoted:
                     logger.warning(
                         "[rdt] a gather group spans pipeline stages; delegating to the "
@@ -1316,8 +1332,8 @@ def make_megatron_weight_source(bridge: Any, module: Any, dtype: torch.dtype) ->
                     "[rdt] dense model at pp==1: PP-local serving would narrow nothing "
                     "and there are no experts to stack; using plain RdtMegatronWeightSource"
                 )
-        except MtpAliasNameError:
-            raise  # the plain source streams the same names, and would fail the group-contiguity check
+        except MtpSourceError:
+            raise  # the plain source is no fallback with MTP: it would fail the group-contiguity check
         except Exception:  # noqa: BLE001
             logger.warning("[rdt] stacked-source probe failed; using plain RdtMegatronWeightSource", exc_info=True)
     return RdtMegatronWeightSource(bridge, module, dtype)
