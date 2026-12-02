@@ -649,7 +649,10 @@ sessions**: the main model, then the drafter. `sharded_rdt` is the exception (be
   receive engine (`inference_servers/draft_model.attach_draft_model`, over `collective_rpc`, ->
   `skyrl_set_draft_model`); the bake gives the
   names the target's `load_weights` skipped to the drafter's, and the drafter's own modules
-  reload and finalize alongside the target's.
+  reload and finalize alongside the target's. The source does not send the copies of the
+  embedding and LM head that some bridges export under the MTP layer's name (DeepSeek-V3,
+  GLM-4.7-Flash: `model.layers.<N>.embed_tokens.weight`, `...shared_head.head.weight`): they
+  stream outside the MTP group, and the drafter shares both modules with the target.
 
 The draft source is `MegatronPolicyWorkerBase._build_draft_weight_source`: a
 `MegatronWeightSource` filtered to the MTP block plus the embedding and output layer. The

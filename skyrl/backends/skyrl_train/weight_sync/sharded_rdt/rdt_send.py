@@ -758,6 +758,33 @@ class MegatronStackedWeightSource(GroupedWeightSource):
         adapter_ctx = self._adapter_tasks_by_base() if wrapped else None
         return non_expert, layers, adapter_ctx
 
+    def _mtp_layer_names(self, non_expert: list, layers: dict) -> tuple:
+        """``(keys, names)``: the ``_stack_key`` of each MTP layer, and the checkpoint names its own tasks map to.
+
+        The walk uses them to drop the alias names of some bridges. The export hooks of DeepSeek-V3 and
+        GLM-4.7-Flash (``maybe_modify_converted_hf_weight``) add ``model.layers.<N>.embed_tokens.weight`` to the
+        embedding task and ``model.layers.<N>.shared_head.head.weight`` to the output layer task, where ``<N>``
+        is the MTP layer. These names carry the MTP layer's key, but they stream before decoder layer 0, and at
+        pp>1 the first stage produces one of them. Sent, they split the MTP group in two (not group-contiguous)
+        or put it on two stages (a demotion). They are copies of ``model.embed_tokens.weight`` and
+        ``lm_head.weight``: the drafter shares both modules with the target, and the engine's bake refuses a
+        drafter that does not.
+
+        ``non_expert`` is the full task list, which every rank builds identically, so a stage that holds no MTP
+        task still knows the keys. No MTP task means no lookup.
+        """
+        mtp_tasks = [t for t in non_expert if is_megatron_mtp_param(t.global_param_name)]
+        mtp_tasks += [lay.fc1[0] for lay in layers.values() if is_megatron_mtp_param(lay.fc1[0].global_param_name)]
+        if not mtp_tasks:
+            return set(), set()
+        reg = self._mapping_registry()
+        names: set = set()
+        for task in mtp_tasks:
+            hf = getattr(reg.megatron_to_hf_lookup(task.global_param_name), "hf_param", None)
+            names.update(hf.values() if isinstance(hf, dict) else [hf] if isinstance(hf, str) else [])
+        keys = {_stack_key(n) for n in names} - {None}
+        return keys, names
+
     def _iter_groups_impl(self, collect_meta: bool) -> Iterator[tuple]:
         """Single group-batched walk driving metadata, iter_full() AND
         iter_groups() so their order agrees by construction. Yields
@@ -793,6 +820,8 @@ class MegatronStackedWeightSource(GroupedWeightSource):
         since ``_expert_geometry`` skips the cross-stage exchange in this mode."""
         non_expert, layers, adapter_ctx = self._build_export_plan()
         pending = dict(layers)  # layers whose experts are not yet emitted
+        mtp_keys, mtp_names = self._mtp_layer_names(non_expert, layers)
+        mtp_started = False  # the MTP tasks stream last (see _build_export_plan)
         if self._pp_local:
             non_expert = [t for t in non_expert if t.param_weight is not None]
 
@@ -851,6 +880,12 @@ class MegatronStackedWeightSource(GroupedWeightSource):
                 if not tensor.is_contiguous():
                     tensor = tensor.contiguous()
                 key = _stack_key(name)
+                if key in mtp_keys and not mtp_started:
+                    if name not in mtp_names:
+                        # A copy of the embedding or LM head that the bridge's export hook adds under the MTP
+                        # layer's name (see _mtp_layer_names). It is not sent.
+                        continue
+                    mtp_started = True
                 if key is None and (prev_key is not None or later_stage):
                     post_names.append(name)
                     post_tensors.append(tensor)

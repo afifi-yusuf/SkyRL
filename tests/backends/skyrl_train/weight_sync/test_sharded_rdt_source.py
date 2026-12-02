@@ -419,6 +419,8 @@ class TestMtpExperts:
         bridge = SimpleNamespace(_model_bridge=model_bridge, hf_pretrained=None)
         return MegatronStackedWeightSource(bridge, module=None, dtype=torch.bfloat16)
 
+    _ALIAS_SUFFIXES = ("embed_tokens.weight", "shared_head.head.weight")
+
     @staticmethod
     def _mg_names(n_layers, n_mtp, moe, hybrid=False):
         """Megatron names of a tiny model: a few decoder layers, then ``n_mtp`` MTP layers.
@@ -457,14 +459,16 @@ class TestMtpExperts:
             # No head: the hybrid stack still puts HF layer n's experts in Megatron layer 2n+1.
             ("glm_moe_dsa.glm5_bridge.GLM5Bridge", 0, True, True),
             ("deepseek.deepseek_v3_bridge.DeepSeekV3Bridge", 1, True, False),
+            ("glm.glm47_flash_bridge.GLM47FlashBridge", 1, True, False),
             ("qwen.qwen3_next_bridge.Qwen3NextBridge", 1, True, False),  # mtp.layers.0, and un-indexed mtp.fc etc.
             ("mimo.mimo_bridge.MimoBridge", 2, False, False),  # model.mtp_layers.<i>: no ".layers."
         ],
     )
     def test_the_walk_is_the_partition_for_each_bridges_mtp_names(self, bridge, n_mtp, moe, hybrid):
-        """Through the real mapping registry, at pp=1: the walk's batches are ``layerwise_groups`` over its
-        metadata, head included, and every name the tasks map to is sent once, with no layer's experts
-        keyed onto another's."""
+        """Through the real mapping registry and export hook, at pp=1: the walk's batches are ``layerwise_groups``
+        over its metadata, head included, and every name the tasks map to is sent once, with no layer's experts
+        keyed onto another's. The copies of the embedding and LM head that the DeepSeek-V3 and GLM-4.7-Flash
+        hooks add under the MTP layer's name are not sent."""
         pytest.importorskip("megatron.bridge", reason="needs the megatron extra")
         from megatron.bridge.models.conversion.utils import extract_sort_key
 
@@ -478,14 +482,26 @@ class TestMtpExperts:
             hf = reg.megatron_to_hf_lookup(task.global_param_name).hf_param
             return list(hf.values()) if isinstance(hf, dict) else [hf]
 
+        # The checkpoints of these families hold the MTP layer's copies of the embedding and LM head, which is
+        # the condition of the DeepSeek-V3 hook.
+        aliases = [f"model.layers.{3 + i}.{s}" for i in range(n_mtp) for s in self._ALIAS_SUFFIXES]
+        hf_state_dict = dict.fromkeys(aliases)
+
+        def exported_names(task):
+            """What the bridge streams for a task: its mapped names, then whatever the export hook adds."""
+            converted = {name: torch.zeros(2, 2) for name in hf_names(task)}
+            return list(bridge_obj.maybe_modify_converted_hf_weight(task, converted, hf_state_dict))
+
         # In the bridge's own task order, which streams mtp.layers.<i> with decoder layer i.
         mg_names = sorted(self._mg_names(3, n_mtp, moe, hybrid), key=extract_sort_key)
         tasks = [SimpleNamespace(param_name=n, global_param_name=n, param_weight=torch.zeros(4, 2)) for n in mg_names]
         src = self._source_with_registry(reg)
         src._bridge.get_conversion_tasks = lambda module: tasks
         src._bridge._model_bridge.stream_weights_megatron_to_hf = lambda *args, conversion_tasks, **kwargs: (
-            (name, torch.zeros(2)) for t in conversion_tasks for name in hf_names(t)
+            (name, torch.zeros(2)) for t in conversion_tasks for name in exported_names(t)
         )
+        streamed = {name for t in tasks for name in exported_names(t)}
+        assert bool(streamed.intersection(aliases)) == (cls in ("DeepSeekV3Bridge", "GLM47FlashBridge"))
 
         meta = [m.name for m in src.metadata]
         assert [names for names, _ in src.iter_groups()] == layerwise_groups(meta)
@@ -621,6 +637,7 @@ class TestMtpExperts:
         src._expert_names, src._layer_geom, src._my_ep_rank = {}, {}, 0
         src._bridge, src._module = SimpleNamespace(hf_pretrained=None), None
         src._build_export_plan = lambda: ([], {("model.layers", layer): lay(layer) for layer in (2, 3, 4)}, None)
+        src._mtp_layer_names = lambda non_expert, layers: (set(), set())  # this stream has no alias names
         stream_fn = lambda *args, **kwargs: iter(stream)  # noqa: E731
         src._prepared_model_bridge = lambda: SimpleNamespace(stream_weights_megatron_to_hf=stream_fn)
         src._expert_names_for = lambda lay, E: [
