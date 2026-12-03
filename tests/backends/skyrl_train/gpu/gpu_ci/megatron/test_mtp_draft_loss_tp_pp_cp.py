@@ -3,7 +3,7 @@
 ``test_mtp_hard_label_loss_vs_native.py`` checks the hard-label loss op by op at TP=1/2 (its docstring explains why
 the two masks line up). Here ``MegatronModelWrapper.forward_backward_mini_batch`` itself runs, under Megatron's
 pipeline schedule and DDP, on the packed layout CP needs. So the parts that only matter across ranks run for real: the
-last stage laying out the token ids its MTP block re-embeds (``stage_needs_input_ids``), the fused LM head's hand-off
+last stage laying out the token ids its MTP block re-embeds (``build_rank_microbatch``), the fused LM head's hand-off
 of the heads' sequence-parallel hidden states, and the CP-aware targets (``target_shift``). Layouts on 8 GPUs (DP
 fills the rest): TP=2 x PP=2 x CP=2, plus PP=2 and CP=2 alone to localize a failure, and PP=4 with virtual pipeline
 stages (VPP=2: the MTP block is in the last chunk of the last rank). Both MTP output paths (materialized logits,
@@ -52,10 +52,18 @@ from skyrl.backends.skyrl_train.distributed.megatron import (
 from skyrl.backends.skyrl_train.distributed.megatron.megatron_strategy import (
     MegatronStrategy,
 )
+from skyrl.backends.skyrl_train.distributed.megatron.rank_microbatch import (
+    HostMicrobatch,
+    LossTensors,
+)
 from skyrl.backends.skyrl_train.mtp import draft_loss, hidden_capture
 from skyrl.backends.skyrl_train.mtp.native_loss_patch import disable_native_mtp_loss
 from skyrl.backends.skyrl_train.patches.te.patch_fa2_head_dim import (
     patch_fa2_head_dim_allowlist,
+)
+from skyrl.backends.skyrl_train.training_batch import REAL_SAMPLE_MASK
+from skyrl.backends.skyrl_train.utils.loss_normalization import (
+    MinibatchLossNormalization,
 )
 from skyrl.backends.skyrl_train.utils.ppo_utils import PolicyLossRegistry
 from skyrl.backends.skyrl_train.workers.megatron import (
@@ -155,31 +163,52 @@ def _trainer_cfg(head: str, chunk: int, loss_type: MTPLossType = MTPLossType.HAR
     return cfg.trainer
 
 
+class _StepRows(dict):
+    """The step's rows as ``MinibatchLossNormalization.from_batch`` reads a ``TrainingInputBatch``."""
+
+    @property
+    def real_sample_mask(self):
+        return self[REAL_SAMPLE_MASK]
+
+
 def _micro_batches(batch, split: str) -> list:
     """``batch`` as the policy worker hands its microbatches to ``forward_backward_mini_batch``: on the host.
 
-    A padding microbatch is as token-based batching builds one: a single real token, loss mask zero.
+    A padding microbatch is as token-based batching builds one: a single real token, loss mask zero, and not a real
+    sample. Every microbatch carries the optimizer step's normalization, counted over the real rows and the DP group
+    as the worker counts it.
     """
     rows, num_padding = SPLITS[split]
     host = {k: v.cpu() for k, v in batch.items()}
-    micros = [{k: v[r] for k, v in host.items()} for r in rows]
+    num_rows = host["loss_mask"].shape[0]
+    normalization = MinibatchLossNormalization.from_batch(
+        _StepRows(host, **{REAL_SAMPLE_MASK: torch.ones(num_rows, dtype=torch.bool)}),
+        dp_group=mpu.get_data_parallel_group(with_context_parallel=False),
+    )
+    tensors = [{k: v[r] for k, v in host.items()} for r in rows]
     for _ in range(num_padding):
         pad = {k: torch.zeros_like(v[:1]) for k, v in host.items()}
         pad["attention_mask"][:, 0] = 1
-        micros.append(pad)
-    for i, m in enumerate(micros):
+        tensors.append(pad)
+    micros = []
+    for i, m in enumerate(tensors):
         zeros = torch.zeros_like(m["loss_mask"])
-        m.update(
-            num_actions=NUM_ACTIONS,
-            old_action_log_probs=zeros,
-            base_action_log_probs=None,
-            advantages=zeros,  # the policy loss then puts exactly zero gradient on every parameter
-            rollout_action_logprobs=None,
-            response_mask=None,
-            rollout_expert_indices=None,
-            num_microbatches=len(micros),
-            num_real_microbatches=len(rows),
-            is_padding_batch=i >= len(rows),
+        micros.append(
+            HostMicrobatch(
+                sequences=m["sequences"],
+                attention_mask=m["attention_mask"],
+                position_ids=m["position_ids"],
+                num_actions=NUM_ACTIONS,
+                is_padding_batch=i >= len(rows),
+                loss=LossTensors(
+                    old_action_log_probs=zeros,
+                    advantages=zeros,  # the policy loss then puts exactly zero gradient on every parameter
+                    loss_mask=m["loss_mask"],
+                    num_microbatches=len(tensors),
+                    real_sample_mask=torch.full((m["loss_mask"].shape[0],), i < len(rows), dtype=torch.bool),
+                    loss_normalization=normalization,
+                ),
+            )
         )
     return micros
 
@@ -203,9 +232,7 @@ def _train_step(
 
     draft_loss.mtp_action_aligned = align_spy
     try:
-        metrics = wrapper.forward_backward_mini_batch(
-            [dict(m) for m in micros], seq_len=SEQ, micro_batch_size=micros[0]["sequences"].shape[0]
-        )
+        metrics = wrapper.forward_backward_mini_batch(micros, seq_len=SEQ, micro_batch_size=micros[0].batch_size)
     finally:
         draft_loss.mtp_action_aligned = orig_align
     wrapper.run_pending_grad_sync()
@@ -231,7 +258,7 @@ def _train_step(
         ddp.zero_grad_buffer()
     # The worker's reduction: over its real microbatches, then over the DP group.
     status = reduce_metrics(
-        {"mtp_loss": [m["mtp_loss"] for m, mb in zip(metrics, micros) if not mb["is_padding_batch"]]},
+        {"mtp_loss": [m["mtp_loss"] for m, mb in zip(metrics, micros) if not mb.is_padding_batch]},
         sum_loss_metrics=True,
     )
     dp_group = mpu.get_data_parallel_group(with_context_parallel=False)
@@ -446,7 +473,7 @@ def _missing_heads_rank(world_size: int, rank: int, init_method: str, *, loss_ty
         wrapper = wrapper_mod.MegatronModelWrapper(trainer_cfg, ddps, policy_loss_fn=PolicyLossRegistry.get("regular"))
         micros = _micro_batches(_make_rl_batch(device), "one_microbatch")
         try:
-            wrapper.forward_backward_mini_batch(micros, seq_len=SEQ, micro_batch_size=micros[0]["sequences"].shape[0])
+            wrapper.forward_backward_mini_batch(micros, seq_len=SEQ, micro_batch_size=micros[0].batch_size)
         except AssertionError as e:
             return str(e)
         return None

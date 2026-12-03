@@ -1,30 +1,27 @@
 set -x
 
-# DAPO for GLM-5.3 (753B glm_moe_dsa MoE, full fine-tuning) with the model's own MTP layer drafting for
-# vLLM. 8 nodes x 8xB200, not colocated: 6 trainer nodes + 2 vLLM engine nodes.
+# DAPO for GLM-5.3 (753B glm_moe_dsa MoE, full fine-tuning) with the model's own MTP (multi-token prediction)
+# layer drafting for vLLM. 8 nodes x 8xB200, not colocated: 6 trainer nodes + 2 vLLM engine nodes.
 #
-# This is a port of the showcase recipe of https://github.com/skyrl-project/SkyRL/pull/2808 to the code
-# that is in this branch (main + the MTP stack, PRs 2758-2763). That recipe needs pieces that are not
-# upstream (cpu_adamw_bf16, nvfp4_online_quant, the drafter on the NVFP4 wires, tiled sharded_rdt pulls).
-# This script keeps the settings that make the speedup visible and replaces the rest:
+# Trainer: TP2 / CP8 / PP3 / EP16, 32768-token microbatches, hard-label draft loss, optimizer state on
+# node-local disk. Engines: one online-FP8 TP8 engine per engine node, k=4 probabilistic drafts.
+# Weight sync: sharded_rdt, which also syncs the drafter.
 #
-#   kept from PR 2808                          | replaced, and with what
-#   -------------------------------------------+---------------------------------------------------
-#   6 trainer + 2 engine nodes, not colocated  | NVFP4 DP8 x EP8 engines -> online-FP8 TP8 engines
-#   16 prompts x 16 samples per step           | cpu_adamw_bf16         -> optimizer_offload_to_disk
-#   k=4 probabilistic drafts, hard-label loss  | TP1/CP16/PP3/EP16 DeepEP -> TP2/CP8/PP3/EP16 alltoall
-#   capture sizes up to max_num_seqs * (k+1)   | NVFP4 KV cache         -> bf16 KV cache
-#   sharded_rdt weight sync, top-k 128 / top-p 0.99
+# Measured on 8x8 B200, 20 steps per arm, means of steps 2-20, one run per arm. The runs predate the
+# megatron-core 73c11cf6 pin and used sharded_rdt with test-only fixes that are now in main:
 #
-# STATUS: ran on 8x8 B200. Step 2 of the MTP arm: policy_train ~160 s (disk optimizer ~64 s), step ~340 s,
-# 10.7 GiB free on the fullest trainer GPU. WEIGHT_SYNC_BACKEND=nccl works as is. The default sharded_rdt
-# needs two fixes that are not in this branch:
-#   1. Ray >= 2.58.0. Ray 2.57.0 segfaults at the first sync (set-before-register race, ray-project/ray#64558).
-#   2. A rebuild of the drafter's W_UK_T / W_UV after each sync. Without it the acceptance length is ~1.55.
+#                       MTP off    MTP on    off / on
+#   step                400.4 s    295.7 s   1.35x
+#   rollout (generate)  206.3 s    107.8 s   1.91x
+#   policy_train        149.5 s    144.2 s   (disk optimizer step ~58 s of it)
+#   weight sync          15.4 s     15.5 s
+#
+# The acceptance length was 3.75. The fullest trainer GPU reached 168.5 GiB.
+# WEIGHT_SYNC_BACKEND=nccl also works; its sync took ~50 s in an earlier run.
 #
 #   bash examples/train/algorithms/dapo/prepare_dapo_data.sh
-#   bash examples/train/spec_decode/run_megatron_dapo_glm5.3_specdecode_port.sh                    # MTP
-#   MTP_ENABLED=false bash examples/train/spec_decode/run_megatron_dapo_glm5.3_specdecode_port.sh  # baseline
+#   bash examples/train/spec_decode/run_megatron_dapo_glm5.3_specdecode_8node.sh                    # MTP
+#   MTP_ENABLED=false bash examples/train/spec_decode/run_megatron_dapo_glm5.3_specdecode_8node.sh  # baseline
 #
 # The two arms differ only in MTP_ENABLED and in the CUDA-graph capture list.
 
@@ -38,15 +35,15 @@ LOGGER="${LOGGER:-wandb}"
 NUM_TRAINER_NODES="${NUM_TRAINER_NODES:-6}"
 NUM_GPUS_PER_NODE=8
 # One online-FP8 TP8 engine per engine node: ~89 GiB/GPU of FP8 weights, the layout the 8-node recipe
-# (../glm5_3/run_dapo_glm5p3_fullft_fp8_rollout_8node.sh) runs. PR 2808 uses DP8 x EP8 with NVFP4 experts
-# (16 sequences per rank); with FP8 experts that layout leaves almost no room for the KV cache.
+# (../glm5_3/run_dapo_glm5p3_fullft_fp8_rollout_8node.sh) runs. A DP8 x EP8 layout with FP8 experts leaves
+# almost no room for the KV cache.
 NUM_INFERENCE_ENGINES="${NUM_INFERENCE_ENGINES:-2}"
 INFERENCE_ENGINE_TENSOR_PARALLEL_SIZE="${INFERENCE_ENGINE_TENSOR_PARALLEL_SIZE:-8}"
 INFERENCE_ENGINE_DATA_PARALLEL_SIZE="${INFERENCE_ENGINE_DATA_PARALLEL_SIZE:-1}"
 INFERENCE_ENGINE_EXPERT_PARALLEL_SIZE="${INFERENCE_ENGINE_EXPERT_PARALLEL_SIZE:-1}"
 # Engine-only nodes: no trainer shares the GPU, so 0.8 (the colocated runs needed 0.7).
 INFERENCE_ENGINE_GPU_MEMORY_UTILIZATION="${INFERENCE_ENGINE_GPU_MEMORY_UTILIZATION:-0.8}"
-# sharded_rdt is the backend PR 2762 adds the drafter sync to. nccl is the fallback.
+# sharded_rdt pulls the MTP layer with the target's layers (~15 s per sync). nccl is the fallback (~50 s).
 WEIGHT_SYNC_BACKEND="${WEIGHT_SYNC_BACKEND:-sharded_rdt}"
 # sharded_rdt needs vLLM's Ray executor (the engine refuses mp at init); nccl runs on mp.
 if [ "$WEIGHT_SYNC_BACKEND" = "sharded_rdt" ]; then
@@ -62,7 +59,7 @@ N_SAMPLES_PER_PROMPT="${N_SAMPLES_PER_PROMPT:-16}"
 EVAL_N_SAMPLES_PER_PROMPT=16
 INFERENCE_ENGINE_MAX_NUM_SEQS=128
 # Megatron's scheduler asserts unless max_training_steps > num_warmup_steps (0 here). 6 steps: step 1 is
-# warm-up, report the mean of steps 2-5 as PR 2808 does.
+# warm-up, report the mean of steps 2-5.
 MAX_TRAINING_STEPS="${MAX_TRAINING_STEPS:-6}"
 EVAL_INTERVAL="${EVAL_INTERVAL:--1}"
 
@@ -81,7 +78,7 @@ LOSS_REDUCTION="token_mean"
 APPLY_OVERLONG_FILTERING=true
 USE_KL_LOSS=false
 TEMPERATURE=1.0
-# GLM-5.3's RL sampler in PR 2808: top-k 128 / top-p 0.99 trim the low-probability tail.
+# top-k 128 / top-p 0.99 trim the low-probability tail.
 TOP_K=128
 TOP_P=0.99
 EVAL_TOP_P=0.7
@@ -104,10 +101,10 @@ MEGATRON_CP="${MEGATRON_CP:-8}"
 MEGATRON_EP="${MEGATRON_EP:-16}"
 MEGATRON_ETP=1
 # The GLM-5 bridge needs one "|"-separated segment per pipeline stage, each starting on a layer that
-# computes its own DSA top-k. 26 / 28 / 24 layers is the split PR 2808 uses: 3 dense layers ("D-"), then
+# computes its own DSA top-k. The split is 26 / 28 / 24 layers: 3 dense layers ("D-"), then
 # attention + MoE layers ("DE").
 HYBRID_LAYER_PATTERN="${HYBRID_LAYER_PATTERN:-D-D-D-$(printf 'DE%.0s' {1..23})|$(printf 'DE%.0s' {1..28})|$(printf 'DE%.0s' {1..24})}"
-# Full activation recompute, one layer at a time (as in PR 2808). Selective [moe] recompute ran out of
+# Full activation recompute, one layer at a time. Selective [moe] recompute ran out of
 # memory at TP8 and was not tried on this layout (10.7 GiB of margin).
 RECOMPUTE_GRANULARITY="${RECOMPUTE_GRANULARITY:-full}"
 RECOMPUTE_METHOD="${RECOMPUTE_METHOD:-uniform}"
@@ -164,7 +161,7 @@ export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800
 export SKYRL_VLLM_START_PORT="${SKYRL_VLLM_START_PORT:-20000}"
 export SKYRL_DUMP_INFRA_LOG_TO_STDOUT=1
 
-RUN_NAME="${RUN_NAME:-sd_dapo_glm5p3_port_tp${MEGATRON_TP}_pp${MEGATRON_PP}_ep${MEGATRON_EP}_${WEIGHT_SYNC_BACKEND}_mtp${MTP_ENABLED}}"
+RUN_NAME="${RUN_NAME:-sd_dapo_glm5p3_tp${MEGATRON_TP}_pp${MEGATRON_PP}_ep${MEGATRON_EP}_${WEIGHT_SYNC_BACKEND}_mtp${MTP_ENABLED}}"
 
 ${UV_RUN:-uv run --isolated} --extra megatron -m examples.train.algorithms.dapo.main_dapo \
   data.train_data="['$TRAIN_FILE']" \

@@ -4,13 +4,18 @@
 
 from __future__ import annotations
 
-from typing import List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
 
 from skyrl.backends.skyrl_train.mtp.soft_ce import shift_mask_for_mtp
 from skyrl.train.config.config import MTPLossType
 from skyrl.train.fused_lm_head import FusedLmHeadBackend
+
+if TYPE_CHECKING:
+    from skyrl.backends.skyrl_train.distributed.megatron.rank_microbatch import (
+        HostMicrobatch,
+    )
 
 
 def _action_columns(cols: int, num_actions: int, target_shift: int) -> Tuple[int, int]:
@@ -102,7 +107,7 @@ def distribution_valid_mask(segment_lengths: torch.Tensor, depth: int, cu_seqlen
 
 
 def mtp_draft_token_counts(
-    micro_batches: List[dict], num_depths: int, *, loss_type: MTPLossType, packed: bool
+    micro_batches: List[HostMicrobatch], num_depths: int, *, loss_type: MTPLossType, packed: bool
 ) -> torch.Tensor:
     """Per MTP depth, the valid draft-loss tokens of the whole mini-batch: every microbatch, summed over DP.
 
@@ -115,17 +120,15 @@ def mtp_draft_token_counts(
 
     counts = torch.zeros(num_depths, dtype=torch.long)
     for batch in micro_batches:
-        attention_mask = batch["attention_mask"].to(torch.bool)
+        attention_mask = batch.attention_mask.to(torch.bool)
         for depth in range(num_depths):
             if loss_type == MTPLossType.HARD_LABEL:
                 cols = attention_mask.shape[1] - 1
-                valid = mtp_action_valid(cols, batch["num_actions"], depth + 2, batch["loss_mask"], attention_mask)
+                valid = mtp_action_valid(cols, batch.num_actions, depth + 2, batch.loss.loss_mask, attention_mask)
             elif not packed:  # MTPLossType.DISTRIBUTION's mask: real positions whose target is a real token
                 valid = shift_mask_for_mtp(attention_mask.float(), depth)
             else:  # the same per packed segment (see distribution_valid_mask)
-                valid = distribution_valid_lengths(
-                    segment_real_lengths(attention_mask, batch.get("sub_seq_lengths")), depth
-                )
+                valid = distribution_valid_lengths(segment_real_lengths(attention_mask, batch.sub_seq_lengths), depth)
             counts[depth] += int(valid.sum())
     counts = counts.to(torch.cuda.current_device())
     torch.distributed.all_reduce(counts, group=mpu.get_data_parallel_group(with_context_parallel=False))
@@ -137,13 +140,14 @@ def mtp_hard_label_draft_loss(
     *,
     fused: bool,
     lm_head_weight: Optional[torch.Tensor],
-    sequences: torch.Tensor,
+    sequences: Optional[torch.Tensor],
+    seq_len: int,
     attention_mask: torch.Tensor,
     sub_seq_lengths: Optional[List[List[int]]],
     num_actions: int,
     loss_mask: torch.Tensor,
-    packed_seq_params,
-    packed_targets: Optional[torch.Tensor],
+    cu_seqlens_padded: Optional[torch.Tensor],
+    packed_sequences: Optional[torch.Tensor],
     tp_grp,
     tp_rank: int,
     chunk_size: Optional[int],
@@ -155,6 +159,11 @@ def mtp_hard_label_draft_loss(
     ``token_counts[d]`` (the mini-batch's valid tokens; see ``mtp_draft_token_counts``): this microbatch's
     share of the mini-batch token mean. Averaged over depths. ``student_outputs`` holds each depth's hidden states
     when ``fused`` (scored with ``lm_head_weight`` through the fused LM-head op), else its logits.
+
+    The token ids are the microbatch's loss inputs (``LossInputs``): packed, ``packed_sequences`` is the full
+    ``[1, T]`` packed stream before CP sharding, whose segments start at ``cu_seqlens_padded``; unpacked
+    (``cu_seqlens_padded`` is None), ``sequences`` is the canonical ``[batch, seq_len]`` batch. ``attention_mask``
+    is canonical ``[batch, seq_len]`` either way.
 
     Scored through the policy's own packed / CP / fused-LM-head log-prob path, with the target shifted
     ``d + 2`` positions instead of one. Only generated (loss-mask) targets count: they are samples from
@@ -196,13 +205,13 @@ def mtp_hard_label_draft_loss(
             chunk_size=chunk_size,
             **extra,
         )
-        if packed_seq_params is not None:
+        if cu_seqlens_padded is not None:
             # Labels come from the full packed sequence every rank holds, so they're right across CP chunk boundaries.
             token_lp = packed_fn(
                 *inputs,
-                packed_targets,
-                packed_seq_params.cu_seqlens_q_padded,
-                sequences.shape[1],
+                packed_sequences,
+                cu_seqlens_padded,
+                seq_len,
                 group=tp_grp,
                 cp_group=mpu.get_context_parallel_group(),
                 attention_mask=attention_mask,

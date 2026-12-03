@@ -226,6 +226,12 @@ class SkyRLShardedRDTWeightTransferInitInfo(WeightTransferInitInfo):
     present and routes each chunk to that class's owner. Derived by the trainer
     from ``WeightSource.held_names()``."""
 
+    producer_lane: list[int] = field(default_factory=list)
+    """Per producer (index into ``trainer_actor_names``), its lane
+    (``sharded_rdt_common.plan_producer_lanes``), one entry per producer.
+    Deployment ``d`` reads from lane ``d % num_lanes``; the producers derive the
+    same lane count from the same table."""
+
     num_consumers: int = 0
     """Total consumer count across the fleet, for M:N routing. Authoritative when
     > 0; at 0 the engine infers it from ``parallel_config``, which is correct for
@@ -514,24 +520,7 @@ class SkyRLShardedRDTWeightTransferEngine(
             raise RuntimeError("Sharded RDT engine requires a trainer producer: set " "init_info.trainer_actor_names.")
 
         consumer_id = self._resolve_consumer_id(init_info)
-        name_owner_class = list(init_info.name_owner_class or [])
-        if name_owner_class and len(name_owner_class) != len(init_info.names):
-            raise RuntimeError(
-                f"Sharded RDT engine: {len(name_owner_class)} owner-class entries " f"for {len(init_info.names)} names."
-            )
-        router = RdtRouter(
-            len(producer_names),
-            self._num_consumers(),
-            list(init_info.owner_sets) or None,
-            name_owner_class or None,
-            list(init_info.names),
-            list(init_info.group_lens),
-            # Carve the block per deployment so every replica's worker w pulls
-            # each name from the same producer, which is what lets that producer
-            # serve all of them from one slot.
-            workers_per_replica=self._workers_per_replica(init_info),
-        )
-        router.validate()
+        router = self._build_router(init_info)
 
         # A fresh router per init, never appended to: every owner index is a
         # position in these lists, so a second init_transfer_engine must not
@@ -571,12 +560,37 @@ class SkyRLShardedRDTWeightTransferEngine(
         router.bind(actors, methods, consumer_id)
         self._router = router
         logger.info(
-            "Sharded RDT engine (consumer %d) bound to all %d producers " "(batched method %r, %d owner class(es))",
+            "Sharded RDT engine (consumer %d) bound to all %d producers "
+            "(batched method %r, %d owner class(es), %d lane(s))",
             consumer_id,
             len(producer_names),
             init_info.produce_method_name,
             len(init_info.owner_sets) or 1,
+            router.num_lanes,
         )
+
+    def _build_router(self, init_info: SkyRLShardedRDTWeightTransferInitInfo) -> RdtRouter:
+        """The validated, unbound router for this fleet's wire data."""
+        name_owner_class = list(init_info.name_owner_class or [])
+        if name_owner_class and len(name_owner_class) != len(init_info.names):
+            raise RuntimeError(
+                f"Sharded RDT engine: {len(name_owner_class)} owner-class entries " f"for {len(init_info.names)} names."
+            )
+        router = RdtRouter(
+            len(init_info.trainer_actor_names),
+            self._num_consumers(),
+            list(init_info.owner_sets) or None,
+            name_owner_class or None,
+            list(init_info.names),
+            list(init_info.group_lens),
+            # Carve the block per deployment so every replica's worker w pulls
+            # each name from the same producer, which is what lets that producer
+            # serve all of them from one slot.
+            workers_per_replica=self._workers_per_replica(init_info),
+            producer_lane=list(init_info.producer_lane),
+        )
+        router.validate()
+        return router
 
     def _workers_per_replica(self, init_info: SkyRLShardedRDTWeightTransferInitInfo) -> int:
         """Consumers per inference deployment, assuming a uniform fleet.
@@ -698,6 +712,7 @@ class SkyRLShardedRDTWeightTransferEngine(
     def finish_weight_update(self) -> None:
         """Drain the deferred pull/process pipeline (so every layer is fully
         loaded) before finalizing the layerwise reload."""
+        from vllm.model_executor.layers.attention import is_deferred_attention_layer
         from vllm.model_executor.model_loader.reload import (
             finalize_layerwise_reload,
         )
@@ -711,6 +726,14 @@ class SkyRLShardedRDTWeightTransferEngine(
             finalize_layerwise_reload(self.model, self.model_config)
             if self._draft is not None:
                 finalize_layerwise_reload(self._draft.unshared, self._draft.config)
+                # The finalize walks ``unshared`` only. A drafter attention layer that holds a module of the
+                # target (get_rope caches one rotary embedding per process) is not in it, so re-derive what it
+                # computes from its synced weights here, as the finalize does for the layers it reaches:
+                # absorbed MLA's W_UK_T / W_UV from kv_b_proj (GLM-5.3, DeepSeek-V3.2).
+                reached = {id(m) for m in self._draft.unshared.modules()}
+                for layer in self._draft.model.modules():
+                    if id(layer) not in reached and is_deferred_attention_layer(layer):
+                        layer.process_weights_after_loading(self._draft.config.dtype)
             # A sleep for the sync (offload_kv_for_weight_sync) zeroes MoE kernel
             # constants that no reload rebuilds.
             restore_moe_kernel_constants(self.model)

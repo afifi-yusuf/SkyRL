@@ -72,20 +72,20 @@ from skyrl.backends.skyrl_train.distributed.megatron.fused_lm_head import (
     fused_lm_head_output_processor,
 )
 from skyrl.backends.skyrl_train.distributed.megatron.megatron_utils import (
-    preprocess_packed_seqs,
-    recover_left_padding,
-    remove_left_padding,
+    packed_seq_params_for,
     to_te_attention_mask,
 )
+from skyrl.backends.skyrl_train.distributed.megatron.rank_microbatch import (
+    HostMicrobatch,
+    LossTensors,
+)
+from skyrl.backends.skyrl_train.distributed.megatron.token_metadata import TokenLayout
 from skyrl.backends.skyrl_train.mtp import draft_loss
 from skyrl.backends.skyrl_train.mtp.adapter import project_mtp_hidden_to_logits
 from skyrl.backends.skyrl_train.mtp.hidden_capture import maybe_capture_mtp_hidden
 from skyrl.backends.skyrl_train.mtp.native_loss_patch import (
     _skyrl_skip_native_mtp_loss,
     disable_native_mtp_loss,
-)
-from skyrl.backends.skyrl_train.workers.megatron import (
-    megatron_model_wrapper as wrapper_mod,
 )
 from skyrl.train.config.config import MTPLossType
 from skyrl.train.fused_lm_head import FusedLmHeadBackend
@@ -225,20 +225,21 @@ def compare_hard_label_vs_native(
     am_bool = attention_mask.to(bool)
 
     def model_inputs(layout):
-        """The trunk inputs SkyRL's forward_step builds for this layout (CP=1)."""
-        if layout == "packed":
-            ids, psp = preprocess_packed_seqs(sequences, am_bool, pre_process=True)
-            pos = preprocess_packed_seqs(position_ids, am_bool, pre_process=True)[0]
-            targets = wrapper_mod._pack_sequence_values(sequences, am_bool, psp)
-            return dict(ids=ids, pos=pos, new_am=None, psp=psp, packed_targets=targets)
-        ids, new_am, pos = remove_left_padding(sequences, am_bool, position_ids, pre_process=True)
-        return dict(ids=ids, pos=pos, new_am=new_am, psp=None, packed_targets=None)
+        """The trunk inputs SkyRL's build_rank_microbatch lays out for this layout (CP=1)."""
+        token_layout = TokenLayout.build(
+            am_bool, packed=layout == "packed", tp_size=mpu.get_tensor_model_parallel_world_size()
+        )
+        ids, pos = token_layout.place(sequences, 0), token_layout.place(position_ids, 0)
+        if token_layout.packed:
+            # At CP=1 the full packed ids the hard-label loss rolls are the model's input ids.
+            psp = packed_seq_params_for(token_layout)
+            return dict(ids=ids, pos=pos, new_am=None, psp=psp, packed_sequences=ids, token_layout=token_layout)
+        new_am = ~token_layout.padding_mask
+        return dict(ids=ids, pos=pos, new_am=new_am, psp=None, packed_sequences=None, token_layout=token_layout)
 
     def to_model_layout(values, inp):
         """Place a ``[batch, seq]`` tensor in the layout the model sees ([1, T] packed or de-padded)."""
-        if inp["psp"] is not None:
-            return wrapper_mod._pack_sequence_values(values, am_bool, inp["psp"])
-        return remove_left_padding(values, am_bool, position_ids, pre_process=True)[0]
+        return inp["token_layout"].place(values, 0)
 
     def head_to_target_coords(values, inp):
         """Move a per-head-position tensor ``[t]`` to its depth-1 target ``[t + 2]``, back in ``[batch, seq]``.
@@ -249,7 +250,7 @@ def compare_hard_label_vs_native(
         shifted = torch.zeros_like(values)
         shifted[..., 2:] = values[..., :-2]
         if inp["psp"] is None:
-            return recover_left_padding(shifted, inp["new_am"], am_bool, seq_len)
+            return inp["token_layout"].to_batch(shifted[inp["new_am"]], 0)
         cu = inp["psp"].cu_seqlens_q_padded.to(torch.long)
         # Packed slot of row r's real column c: segment start cu[r] + c's 0-based ordinal among the row's real
         # tokens (cumsum - 1). Only the am_bool entries are read.
@@ -335,7 +336,7 @@ def compare_hard_label_vs_native(
         fused = head == "fused_triton"
         model.zero_grad(set_to_none=True)
         mtp_mod.MTPLossLoggingHelper.clean_metrics_in_tracker()
-        data = {"attention_mask": attention_mask, "sub_seq_lengths_list": None}
+        data = {}
 
         # forward_step's MTP capture (megatron_model_wrapper.py).
         with maybe_capture_mtp_hidden(model, True) as capture:
@@ -356,7 +357,8 @@ def compare_hard_label_vs_native(
             student_model = capture.model
 
         def depad(t):
-            return recover_left_padding(t, inp["new_am"], am_bool, seq_len)
+            # Back to canonical [batch, seq, ...], zeros at padding.
+            return inp["token_layout"].to_batch(t[inp["new_am"]], 0)
 
         hidden_list = logits_list = None
         if fused:
@@ -372,7 +374,15 @@ def compare_hard_label_vs_native(
                 logits_list = [depad(sl) for sl in logits_list]
         # The batch is the whole mini-batch, so its own valid-token counts make the loss its token mean.
         token_counts = draft_loss.mtp_draft_token_counts(
-            [{"attention_mask": attention_mask, "num_actions": num_actions, "loss_mask": loss_mask}],
+            [
+                HostMicrobatch(
+                    sequences=sequences,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    num_actions=num_actions,
+                    loss=LossTensors(loss_mask=loss_mask),
+                )
+            ],
             len(student_hidden),
             loss_type=MTPLossType.HARD_LABEL,
             packed=inp["psp"] is not None,
@@ -393,12 +403,13 @@ def compare_hard_label_vs_native(
                 fused=fused,
                 lm_head_weight=data.get("lm_head_weight"),
                 sequences=sequences,
-                attention_mask=data["attention_mask"],
-                sub_seq_lengths=data["sub_seq_lengths_list"],
+                seq_len=seq_len,
+                attention_mask=am_bool,
+                sub_seq_lengths=None,
                 num_actions=num_actions,
                 loss_mask=loss_mask,
-                packed_seq_params=inp["psp"],
-                packed_targets=inp["packed_targets"],
+                cu_seqlens_padded=inp["psp"].cu_seqlens_q_padded if inp["psp"] is not None else None,
+                packed_sequences=inp["packed_sequences"],
                 tp_grp=mpu.get_tensor_model_parallel_group(),
                 tp_rank=mpu.get_tensor_model_parallel_rank(),
                 chunk_size=chunk,
