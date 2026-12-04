@@ -58,7 +58,10 @@ def libfabric_version() -> Optional[str]:
 
 def libfabric_has_async_cuda_ipc_copy(version: str) -> bool:
     """Whether this libfabric completes a same-host CUDA read only after its copy has finished
-    (ofiwg/libfabric#12451): upstream from 2.7.0, the AWS fork (``amzn`` builds) from 2.6.0amzn1.0."""
+    (ofiwg/libfabric#12451): upstream from 2.7.0, the AWS fork (``amzn`` builds) from 2.6.0amzn1.0.
+
+    Every later release counts as fixed. Upstream 2.6.0 does not have the change, so a 2.6.x build with no ``amzn``
+    suffix counts as not fixed."""
     match = re.match(r"(\d+)\.(\d+)\.\d+(.*)", version)
     if not match:
         return False
@@ -91,8 +94,8 @@ def warn_if_libfabric_completes_reads_early() -> None:
         f"[sharded_rdt] libfabric {version} on this node can report a same-host GPU read complete before its bytes "
         "arrive. An inference engine on the same host as its trainer rank can then load wrong weights, with no "
         "error (https://github.com/skyrl-project/SkyRL/issues/2850). Fix: install aws-efa-installer >= 1.50.0 "
-        "(libfabric >= 2.6.0amzn1.0) in the node image. Workaround: set FI_EFA_ENABLE_SHM_TRANSFER=0 for the "
-        "trainer and the inference engines."
+        "(libfabric >= 2.6.0amzn1.0) in the node image. Workaround: export FI_EFA_ENABLE_SHM_TRANSFER=0 before "
+        "the training command; SkyRL forwards it to the trainer and inference engine workers."
     )
 
 

@@ -51,8 +51,10 @@ and `NUM_STEPS=<n>` to cut a run short.
   - Below 1.50, libfabric can report a read between two processes on one host complete before its
     bytes arrive, and an engine on the same host as its trainer rank loads wrong weights with no
     error ([#2850](https://github.com/skyrl-project/SkyRL/issues/2850)). SkyRL logs a warning in
-    that case. If you cannot upgrade, set `FI_EFA_ENABLE_SHM_TRANSFER=0` for the trainer and the
-    engines. The `anyscale/ray` base images ship installer 1.42.0.
+    that case. If you cannot upgrade, export `FI_EFA_ENABLE_SHM_TRANSFER=0` in the shell that runs
+    the training command: SkyRL forwards it to the trainer and engine workers through the Ray
+    runtime env, also on a Ray cluster that is already running. The `anyscale/ray` base images
+    ship installer 1.42.0.
   - Below 1.47, NIXL silently falls off the LIBFABRIC provider and the transfer is neither
     fast nor representative — check for `Backend LIBFABRIC was instantiated` in the
     engine logs. EFA is commonly reset by node recycles, so re-check after one.
