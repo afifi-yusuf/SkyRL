@@ -143,7 +143,9 @@ class _LargeEmbModel(nn.Module):
         return self.layer(x, ids)
 
 
-def _row_sharded_embedding_worker(rank: int, world_size: int, port: int, freeze_embedding: bool) -> None:
+def _row_sharded_embedding_worker(
+    rank: int, world_size: int, port: int, freeze_embedding: bool, only_shard_zero: bool
+) -> None:
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
     dist.init_process_group("gloo", rank=rank, world_size=world_size)
@@ -184,11 +186,14 @@ def _row_sharded_embedding_worker(rank: int, world_size: int, port: int, freeze_
         assert tuple(w.to_local().shape) == (my_sz, dim)
 
         # Variable sequence lengths across ranks, including a 0-token rank.
+        # When only_shard_zero=True, every rank requests IDs strictly in shard 0 ([0, 10)),
+        # leaving shards 1 and 2 completely unused (total_recv == 0) to verify backward does not hang.
+        id_high = 10 if only_shard_zero else vocab
         per_rank_lens = [5, 3, 0]
         seq_len = per_rank_lens[rank]
         torch.manual_seed(100 + rank)
         x = torch.randn(1, seq_len, dim, requires_grad=True)
-        ids = torch.randint(0, vocab, (1, seq_len))
+        ids = torch.randint(0, id_high, (1, seq_len))
 
         out = model(x, ids)
         ref_out = ref(x.detach().clone().requires_grad_(True), ids)
@@ -202,7 +207,7 @@ def _row_sharded_embedding_worker(rank: int, world_size: int, port: int, freeze_
             r_len = per_rank_lens[r]
             torch.manual_seed(100 + r)
             xr = torch.randn(1, r_len, dim)
-            idsr = torch.randint(0, vocab, (1, r_len))
+            idsr = torch.randint(0, id_high, (1, r_len))
             (ref(xr, idsr).sum() / world_size).backward()
 
         if freeze_embedding:
@@ -223,8 +228,80 @@ def _row_sharded_embedding_worker(rank: int, world_size: int, port: int, freeze_
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("freeze_embedding,port", [(True, 29531), (False, 29532)])
-def test_apply_fsdp2_row_shards_oversized_embedding_without_all_gather(freeze_embedding: bool, port: int) -> None:
+@pytest.mark.parametrize(
+    "freeze_embedding,only_shard_zero,port",
+    [
+        (True, False, 29531),
+        (False, False, 29532),
+        (False, True, 29533),
+    ],
+)
+def test_apply_fsdp2_row_shards_oversized_embedding_without_all_gather(
+    freeze_embedding: bool, only_shard_zero: bool, port: int
+) -> None:
     """Oversized nn.Embedding tables stay row-sharded (Shard(0) DTensor) under FSDP2 and
-    produce exact forward outputs, AVG-reduced gradients, and full state_dict round-trips."""
-    mp.spawn(_row_sharded_embedding_worker, args=(3, port, freeze_embedding), nprocs=3, join=True)
+    produce exact forward outputs, AVG-reduced gradients (even when some shards receive
+    zero lookups), and full state_dict round-trips."""
+    mp.spawn(_row_sharded_embedding_worker, args=(3, port, freeze_embedding, only_shard_zero), nprocs=3, join=True)
+
+
+def test_row_sharded_embedding_uses_mesh_comm_device_when_cpu_offloaded() -> None:
+    """When cpu_offload=True keeps local_w on CPU while the FSDP mesh is on CUDA,
+    collectives must run on the mesh's CUDA device rather than local_w's CPU device."""
+    from skyrl.backends.skyrl_train.distributed import fsdp_utils
+
+    emb = nn.Embedding(16, 4)
+    emb.weight.requires_grad_(False)
+
+    class _FakeCudaMesh:
+        ndim = 1
+        device_type = "cuda"
+
+        def size(self):
+            return 2
+
+        def get_local_rank(self):
+            return 0
+
+        def get_group(self):
+            return "fake-nccl-pg"
+
+    fake_mesh = _FakeCudaMesh()
+    seen_comm_devices: list[str] = []
+
+    def _fake_all_to_all(output, input, output_split_sizes=None, input_split_sizes=None, group=None):
+        seen_comm_devices.append(input.device.type)
+        output.copy_(input)
+
+    with (
+        patch.object(
+            fsdp_utils.DTensor,
+            "from_local",
+            side_effect=lambda local, *a, **kw: local,
+        ),
+        patch.object(torch.cuda, "current_device", return_value=0),
+    ):
+        fsdp_utils._shard_large_embedding(emb, fake_mesh)
+
+    # Verify the lookup path resolves comm_device from fsdp_mesh.device_type ("cuda"),
+    # not local_w.device ("cpu"), by intercepting torch.device("cuda", 0) on CPU-only machines.
+    orig_device_cls = torch.device
+
+    def _redirect_cuda(arg, *rest):
+        if arg == "cuda":
+            seen_comm_devices.append("cuda_requested")
+            return orig_device_cls("cpu")
+        return orig_device_cls(arg, *rest)
+
+    with (
+        patch.object(fsdp_utils.torch, "device", side_effect=_redirect_cuda),
+        patch.object(torch.cuda, "current_device", return_value=0),
+        patch.object(fsdp_utils.dist, "all_to_all_single", side_effect=_fake_all_to_all),
+    ):
+        # Single-shard lookup (all ids in [0, 8) owned by rank 0)
+        ids = torch.tensor([[0, 3, 7]], dtype=torch.long)
+        out = emb(ids)
+
+    assert "cuda_requested" in seen_comm_devices
+    assert out.shape == (1, 3, 4)
+    assert out.device == ids.device

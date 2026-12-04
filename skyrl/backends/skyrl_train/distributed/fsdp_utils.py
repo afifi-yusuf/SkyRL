@@ -353,10 +353,18 @@ def _shard_large_embedding(
         if param_dtype is not None and local_w.dtype != param_dtype:
             local_w = local_w.to(param_dtype)
         orig_shape = input_ids.shape
-        device = local_w.device
-        flat_ids = input_ids.reshape(-1).to(device=device, dtype=torch.long)
+        orig_device = input_ids.device
+        # Collectives must run on the FSDP mesh's backend device (e.g. CUDA for NCCL),
+        # even when cpu_offload=True keeps local_w (and/or input_ids) on CPU.
+        if fsdp_mesh.device_type == "cuda":
+            comm_device = (
+                orig_device if orig_device.type == "cuda" else torch.device("cuda", torch.cuda.current_device())
+            )
+        else:
+            comm_device = torch.device(fsdp_mesh.device_type)
+        flat_ids = input_ids.reshape(-1).to(device=comm_device, dtype=torch.long)
 
-        bounds = boundaries_cpu.to(device=device)
+        bounds = boundaries_cpu.to(device=comm_device)
         owners = torch.bucketize(flat_ids, bounds, right=True)
         order = torch.argsort(owners, stable=True)
         sorted_ids = flat_ids[order]
@@ -369,7 +377,7 @@ def _shard_large_embedding(
         recv_splits = recv_counts_t.tolist()
         total_recv = sum(recv_splits)
 
-        recv_ids = torch.empty((total_recv,), dtype=torch.long, device=device)
+        recv_ids = torch.empty((total_recv,), dtype=torch.long, device=comm_device)
         dist.all_to_all_single(
             recv_ids,
             sorted_ids,
@@ -378,23 +386,27 @@ def _shard_large_embedding(
             group=pg,
         )
 
-        if total_recv > 0:
-            local_out = F.embedding(
-                recv_ids - my_offset,
-                local_w,
-                padding_idx=local_padding_idx,
-                max_norm=emb.max_norm,
-                norm_type=emb.norm_type,
-                scale_grad_by_freq=emb.scale_grad_by_freq,
-                sparse=emb.sparse,
-            )
-        else:
-            local_out = local_w.new_empty((0, local_w.shape[1]))
+        # Always invoke F.embedding (even when total_recv == 0) so the autograd graph stays
+        # connected to local_w on every rank and unused shards still participate in backward.
+        # Lookup runs on local_w.device (so cpu_offload=True keeps the shard on CPU and only
+        # transfers the looked-up token embeddings to comm_device).
+        lookup_ids = (recv_ids - my_offset).to(device=local_w.device)
+        local_out = F.embedding(
+            lookup_ids,
+            local_w,
+            padding_idx=local_padding_idx,
+            max_norm=emb.max_norm,
+            norm_type=emb.norm_type,
+            scale_grad_by_freq=emb.scale_grad_by_freq,
+            sparse=emb.sparse,
+        )
+        if local_out.device != comm_device:
+            local_out = local_out.to(device=comm_device)
 
         if torch.is_grad_enabled() and local_w.requires_grad:
             gathered_out = _AllToAllSingle.apply(local_out, send_splits, recv_splits, pg, True)
         else:
-            gathered_out = local_w.new_empty((flat_ids.numel(), local_w.shape[1]))
+            gathered_out = local_out.new_empty((flat_ids.numel(), local_w.shape[1]))
             dist.all_to_all_single(
                 gathered_out,
                 local_out.contiguous(),
@@ -404,8 +416,11 @@ def _shard_large_embedding(
             )
 
         inv_order = torch.empty_like(order)
-        inv_order[order] = torch.arange(order.numel(), device=device)
-        return gathered_out[inv_order].view(*orig_shape, local_w.shape[1])
+        inv_order[order] = torch.arange(order.numel(), device=comm_device)
+        out = gathered_out[inv_order].view(*orig_shape, local_w.shape[1])
+        if out.device != orig_device:
+            out = out.to(device=orig_device)
+        return out
 
     emb.forward = _sharded_forward
     return sharded_param
