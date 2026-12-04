@@ -305,3 +305,53 @@ def test_row_sharded_embedding_uses_mesh_comm_device_when_cpu_offloaded() -> Non
     assert "cuda_requested" in seen_comm_devices
     assert out.shape == (1, 3, 4)
     assert out.device == ids.device
+
+
+def test_worker_dispatch_saves_trust_remote_code_tokenizer_on_driver(tmp_path) -> None:
+    """trust_remote_code tokenizers (transformers_modules.*) must not be pickled to Ray workers
+    in save_checkpoint / save_hf_model; WorkerDispatch saves them from the driver instead."""
+    from unittest.mock import MagicMock
+
+    from skyrl.backends.skyrl_train.workers.worker_dispatch import (
+        WorkerDispatch,
+        _is_dynamic_remote_code_tokenizer,
+    )
+
+    class _RemoteCodeTokenizer:
+        __module__ = "transformers_modules.Qwen.Qwen4_hyphen_35B.tokenization_qwen4"
+
+        def __init__(self):
+            self.saved_dirs: list[str] = []
+
+        def save_pretrained(self, save_dir: str) -> None:
+            self.saved_dirs.append(save_dir)
+
+    class _NormalTokenizer:
+        def save_pretrained(self, save_dir: str) -> None:
+            pass
+
+    remote_tok = _RemoteCodeTokenizer()
+    normal_tok = _NormalTokenizer()
+    assert _is_dynamic_remote_code_tokenizer(remote_tok)
+    assert not _is_dynamic_remote_code_tokenizer(normal_tok)
+    assert not _is_dynamic_remote_code_tokenizer(None)
+
+    dispatch = WorkerDispatch.__new__(WorkerDispatch)
+    dispatch._ensure_on_gpu = MagicMock()
+    dispatch.ensure_active_adapter = MagicMock()
+    actor_group = MagicMock()
+    actor_group.async_run_ray_method.return_value = []
+    dispatch._actor_groups = {"policy": actor_group}
+
+    ckpt_dir = str(tmp_path / "ckpt")
+    export_dir = str(tmp_path / "export")
+    with patch("skyrl.backends.skyrl_train.workers.worker_dispatch.deadline.ray_get", return_value=[]):
+        dispatch.save_checkpoint("policy", ckpt_dir, tokenizer=remote_tok)
+        dispatch.save_hf_model("policy", export_dir, tokenizer=remote_tok)
+        dispatch.save_checkpoint("policy", ckpt_dir, tokenizer=normal_tok)
+
+    calls = actor_group.async_run_ray_method.call_args_list
+    assert calls[0].kwargs["tokenizer"] is None
+    assert calls[1].args == ("pass_through", "save_hf_model", export_dir, None)
+    assert calls[2].kwargs["tokenizer"] is normal_tok
+    assert remote_tok.saved_dirs == [os.path.join(ckpt_dir, "huggingface"), export_dir]
